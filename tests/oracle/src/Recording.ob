@@ -1,0 +1,157 @@
+MODULE Recording;
+(* Records what GNU tar and zip write, for Stored: record.sh runs this. Folders 0 to 23 are for GNU tar and 24 to 47 for zip. Beside each
+   folder N are N.names, the entries in their order, with a NUL behind each for tar and a line end for zip, and N.sh, which makes the links
+   and pipes in it and then sets the times and permissions. *)
+IMPORT S := Second, K := Maker, C := Cases, R := Recorded, P := Packed, F := IO.Files, D := IO.Directories, IO, Out := IO.Console,
+  M := Bytes.Managed, Bytes, Math, Text;
+
+CONST Tars* = 24; Zips* = 24; Longest = 600;   (* bytes of content, so that Stored stays small *)
+  GNU = 0; Pax = 1; Ustar = 2; V7 = 3;         (* i MOD 4 for GNU tar *)
+  Later = 2;                                   (* i MOD 6 for zip: sizes after the data *)
+
+VAR made, got: S.List; part: ARRAY S.Most OF BOOLEAN;   (* part: the file system has a quarter of a second more than `modified` *)
+
+PROCEDURE Shorter(content: BYTES): BYTES;
+VAR block: ARRAY Longest OF BYTE; range: Bytes.Range; value: BYTES;
+BEGIN
+  range.count := Math.Min(LEN(content), Longest); ASSERT(M.CopyFrom(content, range, block, 0)); ASSERT(M.Freeze(block, range.count, value) = M.Ok)
+RETURN value
+END Shorter;
+
+(* zip writes sizes after the data only for an entry that it compresses, so each file of such an archive gets a content that shrinks. *)
+PROCEDURE Repeated(times: INTEGER): BYTES;
+VAR i: INTEGER; text: STRING;
+BEGIN FOR i := 1 TO times DO text := text + "low tide\n" END
+RETURN Text.Encode(text)
+END Repeated;
+
+(* zip reads a name from a line, and drops a blank in front. *)
+PROCEDURE Awkward(): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN found := made.n = 0; FOR i := 0 TO made.n - 1 DO found := found OR (made.at[i].name[0] = 32) OR (made.at[i].name[0] = 45) END
+RETURN found
+END Awkward;
+
+PROCEDURE Add(kind: INTEGER; name: STRING);
+VAR e: S.Entry;
+BEGIN e.kind := kind; e.name := Text.Encode(name); e.modified := 1234567890; made.at[made.n] := e; INC(made.n)
+END Add;
+
+(* The entries of folder i, as they must be read from the archive. *)
+PROCEDURE Make(i: INTEGER);
+VAR k, first: INTEGER; tar: BOOLEAN;
+BEGIN
+  K.Seed(1000 + i); tar := i < Tars;
+  IF tar & (i MOD 4 >= Ustar) THEN first := 90 ELSE first := 300 END;
+  REPEAT K.Files(made, first) UNTIL tar OR ~Awkward();
+  first := -1;
+  FOR k := 0 TO made.n - 1 DO
+    made.at[k].content := Shorter(made.at[k].content); part[k] := FALSE;
+    IF made.at[k].kind = S.Folder THEN made.at[k].name := made.at[k].name + Text.Encode("/"); made.at[k].executable := TRUE ELSIF first < 0 THEN first := k END;
+    IF ~tar & (i MOD 6 = Later) & (made.at[k].kind = S.File) THEN made.at[k].content := Repeated(5 + K.Pick(50)) END;
+    IF ~tar THEN made.at[k].modified := 315619200 + made.at[k].modified MOD 1700000000; DEC(made.at[k].modified, made.at[k].modified MOD 2)
+    ELSIF i MOD 4 <= Pax THEN
+      CASE K.Pick(4) OF 0: made.at[k].modified := -1 - K.Pick(100000) | 1: made.at[k].modified := 8589934592 + K.Pick(1000000) | 2: part[k] := TRUE | 3: END
+    END
+  END;
+  IF (K.Pick(2) = 0) & (tar OR (i MOD 6 # Later)) THEN Add(S.SymLink, "link"); made.at[made.n - 1].target := Text.Encode("../\u{e9} x"); made.at[made.n - 1].executable := TRUE END;
+  IF tar & (first >= 0) & (K.Pick(2) = 0) THEN
+    Add(S.HardLink, "hard"); k := made.n - 1; made.at[k].target := made.at[first].name; made.at[k].modified := made.at[first].modified;
+    made.at[k].executable := made.at[first].executable; part[k] := FALSE
+  END;
+  IF tar & (i MOD 4 # V7) & (K.Pick(3) = 0) THEN Add(S.Special, "pipe") END
+END Make;
+
+PROCEDURE Save(path, text: STRING);
+VAR report: F.Report;
+BEGIN ASSERT(F.Replace(path, Text.Encode(text), report) = IO.Ok)
+END Save;
+
+PROCEDURE Decoded(name: BYTES): STRING;
+VAR text: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(name, text, at) = 0)
+RETURN text
+END Decoded;
+
+(* The folders on the way to a name, and the name itself if it is that of a folder. *)
+PROCEDURE Way(folder, name: STRING);
+VAR i, why: INTEGER; path: STRING;
+BEGIN
+  FOR i := 0 TO LEN(name) - 1 DO
+    IF name[i] = "/" THEN ASSERT(Text.Substr(name, 0, i, path)); ASSERT(D.Ensure(folder + "/" + path, why) = IO.Ok) END
+  END
+END Way;
+
+PROCEDURE Trees*(folder: STRING);
+VAR i, k, why: INTEGER; root, name, path, names, links, times, end: STRING; report: F.Report; e: S.Entry;
+BEGIN
+  FOR i := 0 TO Tars + Zips - 1 DO
+    Make(i); root := folder + "/" + Text.FromInt(i); ASSERT(D.Create(root, why) = IO.Ok); names := ""; links := ""; times := "";
+    IF i < Tars THEN end := "\0" ELSE end := "\n" END;
+    FOR k := 0 TO made.n - 1 DO
+      e := made.at[k]; name := Decoded(e.name); path := "'./" + name + "'"; names := names + (name + end); Way(root, name);
+      IF e.kind = S.File THEN ASSERT(F.Replace(root + "/" + name, e.content, report) = IO.Ok)
+      ELSIF e.kind = S.SymLink THEN links := links + ("ln -s '" + Decoded(e.target) + "' " + path + "\n")
+      ELSIF e.kind = S.HardLink THEN links := links + ("ln './" + Decoded(e.target) + "' " + path + "\n")
+      ELSIF e.kind = S.Special THEN links := links + ("mkfifo " + path + "\n")
+      END;
+      IF e.kind # S.HardLink THEN
+        IF e.kind # S.SymLink THEN
+          IF e.executable THEN times := times + ("chmod 755 " + path + "\n") ELSE times := times + ("chmod 644 " + path + "\n") END
+        END;
+        times := times + ("at " + Text.FromInt(e.modified)); IF part[k] THEN times := times + ".25" END; times := times + (" " + path + "\n")
+      END
+    END;
+    Save(root + ".names", names); Save(root + ".sh", links + times)
+  END
+END Trees;
+
+(* ---- Stored.ob ---- *)
+
+PROCEDURE Say(text: STRING);
+BEGIN ASSERT(Out.Print(text) = IO.Ok)
+END Say;
+
+PROCEDURE SayHex(value: BYTES);
+CONST Digits = "0123456789abcdef";
+VAR i, run: INTEGER; text: STRING;
+BEGIN
+  i := 0; text := "";
+  WHILE i < LEN(value) DO
+    run := 0; WHILE (i + run < LEN(value)) & (value[i + run] = 0) DO INC(run) END;
+    IF run > 2 THEN text := text + ("z" + Text.FromInt(run) + "."); INC(i, run)
+    ELSE text := text + (STR(Digits[value[i] DIV 16]) + STR(Digits[value[i] MOD 16])); INC(i)
+    END
+  END;
+  Say(text)
+END SayHex;
+
+PROCEDURE SayCase(i: INTEGER; tar: BOOLEAN; data: BYTES; list: S.List);
+VAR k: INTEGER; e: S.Entry;
+BEGIN
+  IF i = 0 THEN Say("    ") ELSE Say("  | ") END; Say(Text.FromInt(i));
+  IF tar THEN Say(": tar := TRUE; d := \"") ELSE Say(": tar := FALSE; d := \"") END; SayHex(data); Say("\";\n      w := \"");
+  FOR k := 0 TO list.n - 1 DO
+    e := list.at[k]; Say(Text.FromInt(e.kind) + Text.FromInt(ORD(e.executable)) + " " + Text.FromInt(e.modified) + " ");
+    SayHex(e.name); Say(" "); SayHex(e.target); Say(" "); SayHex(e.content); Say(";")
+  END;
+  Say("\"\n")
+END SayCase;
+
+PROCEDURE Store*(folder: STRING);
+VAR i: INTEGER; tar: BOOLEAN; data: BYTES; path: STRING; report: F.Report; b: P.Buffer;
+BEGIN
+  Say("MODULE Stored;\n(* Generated by record.sh. Do not edit. Cases reads it. *)\n\nPROCEDURE Case*(i: INTEGER; VAR tar: BOOLEAN; VAR d, w: STRING);\nBEGIN\n  CASE i OF\n");
+  FOR i := 0 TO C.Count - 1 DO
+    IF i < Tars + Zips THEN
+      tar := i < Tars; path := folder + "/" + Text.FromInt(i); IF tar THEN path := path + ".tar" ELSE path := path + ".zip" END;
+      ASSERT(F.ReadAll(path, 10000000, data, report) = IO.Ok); Make(i); ASSERT(S.Read(tar, data, got)); ASSERT(S.SameList(got, made))
+    ELSE C.Case(i, tar, data, made)
+    END;
+    SayCase(i, tar, data, made)
+  END;
+  R.Golden(made);
+  Say("  END\nEND Case;\n\nPROCEDURE Tar*(): STRING;\nBEGIN RETURN \""); K.Exactly(made, b); SayHex(K.Freeze(b));
+  Say("\"\nEND Tar;\n\nPROCEDURE Zip*(): STRING;\nBEGIN RETURN \""); K.Stored(made, b); SayHex(K.Freeze(b)); Say("\"\nEND Zip;\nEND Stored.\n")
+END Store;
+END Recording.

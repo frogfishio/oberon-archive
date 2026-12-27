@@ -1,0 +1,122 @@
+(** Internal: pieces of BYTES values. Programs use Archive.Tar and Archive.Zip. *)
+MODULE Archive.Data;
+IMPORT Bytes, Managed := Bytes.Managed, CRC32 := Hash.CRC32, Text, UTF8 := Text.UTF8;
+
+CONST Chunk = 16384;   (* LIMITS.md#blocks-for-copying *)
+
+(** Hand over the only reference, so that appending can extend the value in place. *)
+PROCEDURE Surrender*(VAR value: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := value; value := empty
+RETURN result
+END Surrender;
+
+PROCEDURE Append*(VAR value: BYTES; more: BYTES);
+BEGIN value := Surrender(value) + more
+END Append;
+
+PROCEDURE Freeze*(buffer: ARRAY OF BYTE; used: INTEGER): BYTES;
+VAR value: BYTES;
+BEGIN ASSERT(Managed.Freeze(buffer, used, value) = Managed.Ok)
+RETURN value
+END Freeze;
+
+PROCEDURE SmallSlice(data: BYTES; part: Bytes.Range): BYTES;
+VAR small: ARRAY 256 OF BYTE;   (* LIMITS.md#blocks-for-copying *)
+BEGIN ASSERT(Managed.CopyFrom(data, part, small, 0))
+RETURN Freeze(small, part.count)
+END SmallSlice;
+
+PROCEDURE LargeSlice(data: BYTES; start, left: INTEGER): BYTES;
+VAR chunk: ARRAY Chunk OF BYTE; part: Bytes.Range; result: BYTES;
+BEGIN
+  part.start := start;
+  WHILE left > 0 DO
+    part.count := left; IF left > Chunk THEN part.count := Chunk END;
+    ASSERT(Managed.CopyFrom(data, part, chunk, 0));
+    Append(result, Freeze(chunk, part.count));
+    INC(part.start, part.count); DEC(left, part.count)
+  END
+RETURN result
+END LargeSlice;
+
+PROCEDURE Slice*(data: BYTES; start, count: INTEGER): BYTES;
+VAR part: Bytes.Range; result: BYTES;
+BEGIN
+  ASSERT(Bytes.ValidRange(LEN(data), start, count));
+  part.start := start; part.count := count;
+  IF count <= 256 THEN result := SmallSlice(data, part) ELSE result := LargeSlice(data, start, count) END
+RETURN result
+END Slice;
+
+(** The bytes of a text in UTF-8, gathered in blocks. *)
+PROCEDURE Encoded*(s: STRING): BYTES;
+VAR block: ARRAY 512 OF BYTE; i, c, n: INTEGER; result: BYTES;   (* LIMITS.md#blocks-for-copying *)
+
+  PROCEDURE Tail(shift: INTEGER);   (* six bits of c, for one of the bytes after the first *)
+  BEGIN block[n] := 80H + ASR(c, shift) MOD 64; INC(n)
+  END Tail;
+
+BEGIN
+  n := 0;
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF n > LEN(block) - 4 THEN Append(result, Freeze(block, n)); n := 0 END;
+    c := ORD(s[i]);
+    IF c < 80H THEN block[n] := c; INC(n)
+    ELSIF c < 800H THEN block[n] := 0C0H + c DIV 64; INC(n); Tail(0)
+    ELSIF c < 10000H THEN block[n] := 0E0H + c DIV 4096; INC(n); Tail(6); Tail(0)
+    ELSE block[n] := 0F0H + c DIV 262144; INC(n); Tail(12); Tail(6); Tail(0) END
+  END;
+  Append(result, Freeze(block, n))
+RETURN result
+END Encoded;
+
+(** The text that data holds in UTF-8. FALSE, and text unchanged, if it is none. *)
+PROCEDURE Decode*(data: BYTES; VAR text: STRING): BOOLEAN;
+VAR block: ARRAY 512 OF BYTE; now: Bytes.Range; piece, s: STRING; i, start, back, at: INTEGER; ok: BOOLEAN;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  start := 0; ok := TRUE;
+  WHILE ok & (start < LEN(data)) DO
+    now.start := 0; now.count := LEN(data) - start;
+    IF now.count > LEN(block) THEN
+      now.count := LEN(block); back := 0;                (* not inside a character, which has at most four bytes *)
+      WHILE (back < 3) & (data[start + now.count] DIV 64 = 2) DO DEC(now.count); INC(back) END   (* LIMITS.md#fixed-by-the-formats *)
+    END;
+    FOR i := 0 TO now.count - 1 DO block[i] := data[start + i] END;
+    ok := Text.DecodeField(block, now, piece, at) = UTF8.Ok;
+    IF ok THEN s := s + piece; INC(start, now.count) END
+  END;
+  IF ok THEN text := s END
+RETURN ok
+END Decode;
+
+(** Whether data holds exactly these bytes at `at`. *)
+PROCEDURE Match*(data: BYTES; at: INTEGER; wanted: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := Bytes.ValidRange(LEN(data), at, LEN(wanted)); i := 0;
+  WHILE same & (i < LEN(wanted)) DO same := data[at + i] = wanted[i]; INC(i) END
+RETURN same
+END Match;
+
+PROCEDURE U16*(data: BYTES; at: INTEGER): INTEGER;
+RETURN data[at] + 256 * data[at + 1]
+END U16;
+
+PROCEDURE U32*(data: BYTES; at: INTEGER): INTEGER;
+RETURN U16(data, at) + 65536 * U16(data, at + 2)
+END U32;
+
+PROCEDURE Checksum*(data: BYTES): INTEGER;
+VAR chunk: ARRAY 4096 OF BYTE; state: CRC32.State; part: Bytes.Range; left: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  part.start := 0; left := LEN(data);
+  WHILE left > 0 DO
+    part.count := left; IF left > LEN(chunk) THEN part.count := LEN(chunk) END;
+    ASSERT(Managed.CopyFrom(data, part, chunk, 0));
+    ASSERT(CRC32.Update(state, chunk, 0, part.count));
+    INC(part.start, part.count); DEC(left, part.count)
+  END
+RETURN CRC32.Value(state)
+END Checksum;
+END Archive.Data.

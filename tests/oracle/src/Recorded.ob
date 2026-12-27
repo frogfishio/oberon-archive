@@ -1,0 +1,43 @@
+MODULE Recorded;
+(* The archives that other programs made, by Cases, and two that the library must write byte for
+   byte. What is wanted is confirmed by Second and Maker, which share nothing with the library. *)
+IMPORT A := Archive, C := Cases, S := Second, K := Maker, L := Library, P := Packed, Text;
+
+VAR wanted, got: S.List; problem: ARRAY S.Most OF INTEGER; b: P.Buffer;
+
+PROCEDURE Read(i: INTEGER);
+VAR tar: BOOLEAN; data: BYTES; status, k: INTEGER;
+BEGIN
+  C.Case(i, tar, data, wanted); ASSERT(S.Read(tar, data, got)); ASSERT(S.SameList(got, wanted));
+  status := L.Read(tar, data, got, problem);
+  IF tar THEN ASSERT(status = A.Done); ASSERT(S.SameList(got, wanted)) (* TAR *)
+  ELSE ASSERT(status = A.Done); FOR k := 0 TO got.n - 1 DO ASSERT((problem[k] = A.OutsideTarget) = S.Outside(got, k)) END; ASSERT(S.SameList(got, wanted)) (* ZIP *)
+  END;
+  FOR k := 0 TO got.n - 1 DO
+    IF S.Outside(got, k) THEN ASSERT(problem[k] = A.OutsideTarget) ELSE ASSERT(problem[k] = A.Ok) END
+  END
+END Read;
+
+(* Four entries: a file, an empty one, one with a long name, and a folder. *)
+PROCEDURE Golden*(VAR list: S.List);
+VAR long: STRING; i: INTEGER;
+BEGIN
+  FOR i := 1 TO 70 DO long := long + "b/" END; FOR i := 1 TO 40 DO long := long + "x" END;
+  list.n := 4; FOR i := 0 TO 3 DO list.at[i].kind := S.File; list.at[i].modified := 0; list.at[i].executable := FALSE; list.at[i].content := Text.Encode("") END;
+  list.at[0].name := Text.Encode("a.txt"); list.at[0].content := Text.Encode("low tide"); list.at[1].name := Text.Encode("empty");
+  list.at[2].name := Text.Encode(long); list.at[2].content := C.Raw("000102"); list.at[3].name := Text.Encode("dir"); list.at[3].kind := S.Folder
+END Golden;
+
+PROCEDURE CheckGolden;
+BEGIN
+  Golden(wanted);
+  K.Exactly(wanted, b); ASSERT(K.Freeze(b) = C.GoldenTar()); K.Stored(wanted, b); ASSERT(K.Freeze(b) = C.GoldenZip());
+  ASSERT(L.Write(TRUE, wanted) = C.GoldenTar());
+  ASSERT(L.Write(FALSE, wanted) = C.GoldenZip())
+END CheckGolden;
+
+PROCEDURE All*;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO C.Count - 1 DO Read(i) END; CheckGolden
+END All;
+END Recorded.

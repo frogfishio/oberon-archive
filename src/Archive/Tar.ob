@@ -1,0 +1,512 @@
+(** TAR archives as whole values: read from BYTES, and written to BYTES. The statuses, Entry and Limits are in Archive.
+
+    TAR has checksums for its headers but none for content, so damage there cannot be noticed. For .tar.gz use Compress.Gzip before
+    or after. It reads ustar and older headers, the pax records for name, link, size and time, and GNU long names. *)
+MODULE Archive.Tar;
+IMPORT A := Archive, D := Archive.Data, Index := Archive.Index, Names := Archive.Names,
+       Bytes, Text;
+
+CONST
+  Block = 512;   (* LIMITS.md#fixed-by-the-formats *)
+  Closed = 0; Reading = 1; Ended = 2;
+  MaxOctal = 8589934591;       (* eleven octal digits: the most ustar can say *)   (* LIMITS.md#what-a-tar-can-hold *)
+  MaxInteger = 9223372036854775807;   (* LIMITS.md#largest-integer *)
+
+TYPE
+  (** Reads one archive from its first entry to its last. Open it first. It is a plain value and needs no closing. *)
+  Reader* = RECORD
+    data: BYTES; limits: A.Limits;
+    state, status, errorAt: INTEGER;
+    pos, entries, total: INTEGER;
+    seen, links: Index.Set
+  END;
+
+  (** Collects entries for a new archive. A new Writer is an empty archive and needs neither opening nor closing.
+
+      `modified`: the time that Add and AddFolder give to entries, in seconds since 1970. It is 0 until you set it, so that the same
+      input gives the same bytes. *)
+  Writer* = RECORD
+    modified*: INTEGER;
+    body: BYTES; seen: Index.Set
+  END;
+
+  Header = RECORD
+    type, size, modified: INTEGER;
+    executable, pax: BOOLEAN;    (* pax: a pax record gave the name *)
+    name, link: BYTES
+  END;
+
+  (* What extension headers say about the entry that follows them. *)
+  Extension = RECORD
+    any, pax, hasName, hasLink, hasSize, hasTime: BOOLEAN;
+    name, link: BYTES; size, modified: INTEGER
+  END;
+
+(* ---- Header fields ---- *)
+
+(* An octal field with blanks around it, or the GNU form with the high bit set: a big-endian
+   number in two's complement. Empty means 0. *)
+PROCEDURE Number(data: BYTES; at, width: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR i, v, first: INTEGER; ok: BOOLEAN;
+BEGIN
+  v := 0; i := 1; ok := TRUE; first := data[at];
+  IF first >= 128 THEN
+    ok := (first = 128) OR (first = 255);
+    IF first = 255 THEN v := -1 END;
+    WHILE ok & (i < width) DO
+      ok := (v < MaxInteger DIV 256) & (v > -(MaxInteger DIV 256));   (* LIMITS.md#largest-integer *)
+      IF ok THEN v := v * 256 + data[at + i]; INC(i) END
+    END
+  ELSE
+    i := 0;
+    WHILE (i < width) & (data[at + i] = 32) DO INC(i) END;
+    WHILE (i < width) & (data[at + i] >= 48) & (data[at + i] <= 55) DO v := v * 8 + data[at + i] - 48; INC(i) END;
+    WHILE (i < width) & (data[at + i] = 32) DO INC(i) END;
+    ok := (i = width) OR (data[at + i] = 0)
+  END;
+  IF ok THEN value := v END
+RETURN ok
+END Number;
+
+(* The bytes of a field up to its first NUL. *)
+PROCEDURE Field(data: BYTES; at, width: INTEGER): BYTES;
+VAR n: INTEGER;
+BEGIN
+  n := 0; WHILE (n < width) & (data[at + n] # 0) DO INC(n) END
+RETURN D.Slice(data, at, n)
+END Field;
+
+(* Old programs summed signed bytes. Both sums are accepted, as everywhere. *)
+PROCEDURE ChecksumFits(data: BYTES; at: INTEGER): BOOLEAN;
+VAR i, b, plain, signed, wanted: INTEGER; ok: BOOLEAN;
+BEGIN
+  plain := 0; signed := 0;
+  FOR i := 0 TO Block - 1 DO
+    b := data[at + i]; IF (i >= 148) & (i < 156) THEN b := 32 END;
+    INC(plain, b); INC(signed, b); IF b >= 128 THEN DEC(signed, 256) END   (* LIMITS.md#fixed-by-the-formats *)
+  END;
+  ok := Number(data, at + 148, 8, wanted)   (* LIMITS.md#fixed-by-the-formats *)
+RETURN ok & ((wanted = plain) OR (wanted = signed))
+END ChecksumFits;
+
+PROCEDURE ReadHeader(data: BYTES; at: INTEGER; VAR h: Header): BOOLEAN;
+VAR mode: INTEGER; prefix: BYTES; ok: BOOLEAN;
+BEGIN
+  mode := 0;
+  ok := ChecksumFits(data, at) & Number(data, at + 100, 8, mode) & Number(data, at + 124, 12, h.size)   (* LIMITS.md#fixed-by-the-formats *)
+      & Number(data, at + 136, 12, h.modified) & (h.size >= 0);   (* LIMITS.md#fixed-by-the-formats *)
+  IF ok THEN
+    h.executable := ODD(mode DIV 64); h.type := data[at + 156];
+    h.name := Field(data, at, 100); h.link := Field(data, at + 157, 100);   (* LIMITS.md#what-a-tar-can-hold *)
+    (* GNU headers end the magic with a blank and use the prefix for something else. *)
+    IF D.Match(data, at + 257, "ustar\0"::bytes) THEN
+      prefix := Field(data, at + 345, 155);   (* LIMITS.md#what-a-tar-can-hold *)
+      IF LEN(prefix) > 0 THEN h.name := prefix + (Text.Encode("/") + h.name) END
+    END
+  END
+RETURN ok
+END ReadHeader;
+
+PROCEDURE AllZero(data: BYTES; start, stop: INTEGER; VAR at: INTEGER): BOOLEAN;
+BEGIN
+  at := start; WHILE (at < stop) & (data[at] = 0) DO INC(at) END
+RETURN at = stop
+END AllZero;
+
+(* ---- pax records: "length key=value" LF ---- *)
+
+(* A run of decimal digits from i. FALSE if there is none or it is too large. *)
+PROCEDURE Decimal(data: BYTES; VAR i: INTEGER; stop: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR start, v: INTEGER; ok: BOOLEAN;
+BEGIN
+  start := i; v := 0; ok := TRUE;
+  WHILE ok & (i < stop) & (data[i] >= 48) & (data[i] <= 57) DO
+    ok := v < MaxInteger DIV 10;   (* LIMITS.md#largest-integer *)
+    IF ok THEN v := v * 10 + data[i] - 48; INC(i) END
+  END;
+  ok := ok & (i > start); IF ok THEN value := v END
+RETURN ok
+END Decimal;
+
+(* Seconds with an optional sign and fraction, rounded down. *)
+PROCEDURE Seconds(data: BYTES; i, stop: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR v: INTEGER; minus, ok, fraction: BOOLEAN;
+BEGIN
+  minus := (i < stop) & (data[i] = 45); IF minus THEN INC(i) END;
+  ok := Decimal(data, i, stop, v); fraction := FALSE;
+  IF ok & (i < stop) & (data[i] = 46) THEN
+    INC(i);
+    WHILE (i < stop) & (data[i] >= 48) & (data[i] <= 57) DO fraction := fraction OR (data[i] # 48); INC(i) END
+  END;
+  ok := ok & (i = stop);
+  IF ok THEN
+    IF minus THEN v := -v; IF fraction THEN DEC(v) END END;
+    value := v
+  END
+RETURN ok
+END Seconds;
+
+(* Apply one record. A global record would change every later entry: only those that this
+   library does not use are accepted there. *)
+PROCEDURE ApplyRecord(data: BYTES; key, equals, stop: INTEGER; global: BOOLEAN; VAR e: Extension): INTEGER;
+VAR status, n, i: INTEGER; name, link, size, time, ok: BOOLEAN;
+BEGIN
+  n := equals - key; status := A.Ok; ok := TRUE;
+  name := (n = 4) & D.Match(data, key, "path"::bytes);
+  link := (n = 8) & D.Match(data, key, "linkpath"::bytes);
+  size := (n = 4) & D.Match(data, key, "size"::bytes);
+  time := (n = 5) & D.Match(data, key, "mtime"::bytes);
+  IF (n >= 11) & D.Match(data, key, "GNU.sparse."::bytes) THEN status := A.Unsupported   (* LIMITS.md#fixed-by-the-formats *)
+  ELSIF name OR link OR size OR time THEN
+    IF global THEN status := A.Unsupported
+    ELSIF name THEN e.hasName := TRUE; e.name := D.Slice(data, equals + 1, stop - equals - 1)
+    ELSIF link THEN e.hasLink := TRUE; e.link := D.Slice(data, equals + 1, stop - equals - 1)
+    ELSIF size THEN
+      e.hasSize := TRUE; i := equals + 1; ok := Decimal(data, i, stop, e.size) & (i = stop)
+    ELSE e.hasTime := TRUE; ok := Seconds(data, equals + 1, stop, e.modified)
+    END
+  END;
+  IF ~ok THEN status := A.Corrupt END
+RETURN status
+END ApplyRecord;
+
+PROCEDURE ReadRecords(data: BYTES; start, count: INTEGER; global: BOOLEAN; VAR e: Extension; VAR at: INTEGER): INTEGER;
+VAR i, stop, size, equals, status: INTEGER;
+BEGIN
+  at := start; stop := start + count; status := A.Ok;
+  WHILE (status = A.Ok) & (at < stop) DO
+    i := at;
+    IF ~Decimal(data, i, stop, size) OR (i >= stop) OR (size > stop - at) OR (size < i - at + 4) THEN
+      status := A.Corrupt
+    ELSIF (data[i] # 32) OR (data[at + size - 1] # 10) THEN status := A.Corrupt
+    ELSE
+      INC(i); equals := i;
+      WHILE (equals < at + size - 1) & (data[equals] # 61) DO INC(equals) END;
+      IF (equals = i) OR (equals = at + size - 1) THEN status := A.Corrupt
+      ELSE status := ApplyRecord(data, i, equals, at + size - 1, global, e)
+      END
+    END;
+    IF status = A.Ok THEN INC(at, size) END
+  END
+RETURN status
+END ReadRecords;
+
+(* ---- Reading ---- *)
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER);
+BEGIN r.state := Ended; r.status := status; r.errorAt := at
+END Fail;
+
+(* pos is at the first zero block. POSIX ends an archive with two. *)
+PROCEDURE CheckEnd(VAR r: Reader);
+VAR at: INTEGER;
+BEGIN
+  IF LEN(r.data) - r.pos < 2 * Block THEN   (* LIMITS.md#fixed-by-the-formats *)
+    IF AllZero(r.data, r.pos, LEN(r.data), at) THEN Fail(r, A.Truncated, LEN(r.data)) ELSE Fail(r, A.Corrupt, at) END
+  ELSIF ~AllZero(r.data, r.pos + Block, r.pos + 2 * Block, at) THEN Fail(r, A.Corrupt, at)
+  ELSIF ~AllZero(r.data, at, LEN(r.data), at) THEN Fail(r, A.TrailingData, at)
+  ELSE Fail(r, A.Done, -1)
+  END
+END CheckEnd;
+
+(* Find size bytes and their padding after the header at pos, and move past them. *)
+PROCEDURE TakeContent(VAR r: Reader; size: INTEGER; VAR start: INTEGER): BOOLEAN;
+VAR room: INTEGER; ok: BOOLEAN;
+BEGIN
+  start := r.pos + Block; room := LEN(r.data) - start;
+  ok := (size <= room) & ((-size) MOD Block <= room - size);
+  IF ok THEN r.pos := start + size + (-size) MOD Block ELSE Fail(r, A.Truncated, LEN(r.data)) END
+RETURN ok
+END TakeContent;
+
+(* An extension header: pax records, or a GNU long name or link. *)
+PROCEDURE ReadExtension(VAR r: Reader; h: Header; VAR e: Extension);
+VAR start, at, header, status: INTEGER;
+BEGIN
+  header := r.pos;
+  IF h.size > r.limits.entryBytes THEN Fail(r, A.TooLarge, header)
+  ELSIF TakeContent(r, h.size, start) THEN
+    IF h.type = ORD("g") THEN
+      status := ReadRecords(r.data, start, h.size, TRUE, e, at);
+      IF status # A.Ok THEN Fail(r, status, at) END
+    ELSIF h.type = ORD("x") THEN
+      IF e.pax OR e.any THEN Fail(r, A.Corrupt, header)
+      ELSE
+        status := ReadRecords(r.data, start, h.size, FALSE, e, at);
+        IF status # A.Ok THEN Fail(r, status, at) END;
+        e.pax := TRUE; e.any := TRUE
+      END
+    ELSIF h.type = ORD("L") THEN
+      IF e.hasName THEN Fail(r, A.Corrupt, header) END;
+      e.hasName := TRUE; e.any := TRUE; e.name := Field(r.data, start, h.size)
+    ELSE
+      IF e.hasLink THEN Fail(r, A.Corrupt, header) END;
+      e.hasLink := TRUE; e.any := TRUE; e.link := Field(r.data, start, h.size)
+    END
+  END
+END ReadExtension;
+
+PROCEDURE KindOf(h: Header): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  IF h.type = 0 THEN
+    kind := A.File;                      (* before ustar a slash marked a folder *)
+    IF (LEN(h.name) > 0) & (h.name[LEN(h.name) - 1] = 47) THEN kind := A.Folder END
+  ELSIF (h.type = ORD("0")) OR (h.type = ORD("7")) THEN kind := A.File
+  ELSIF h.type = ORD("5") THEN kind := A.Folder
+  ELSIF h.type = ORD("2") THEN kind := A.SymLink
+  ELSIF h.type = ORD("1") THEN kind := A.HardLink
+  ELSIF (h.type = ORD("3")) OR (h.type = ORD("4")) OR (h.type = ORD("6")) THEN kind := A.Special
+  ELSE kind := -1
+  END
+RETURN kind
+END KindOf;
+
+PROCEDURE ReadEntry(VAR r: Reader; VAR h: Header; e: Extension; VAR entry: A.Entry): INTEGER;
+VAR fresh: A.Entry; key: BYTES; start, header, status: INTEGER;
+BEGIN
+  header := r.pos; status := A.Ok;
+  IF e.hasName THEN h.name := e.name END;
+  IF e.hasLink THEN h.link := e.link END;
+  IF e.hasSize THEN h.size := e.size END;
+  IF e.hasTime THEN h.modified := e.modified END;
+  fresh.kind := KindOf(h);
+  IF r.entries = r.limits.entries THEN Fail(r, A.TooLarge, header)
+  (* Programs disagree whether content follows a link or folder that declares a size. *)
+  ELSIF (fresh.kind < 0) OR (fresh.kind # A.File) & (h.size > 0) THEN Fail(r, A.Unsupported, header)
+  ELSIF TakeContent(r, h.size, start) THEN
+    IF (h.size > r.limits.entryBytes) OR (h.size > r.limits.totalBytes - r.total) THEN
+      Fail(r, A.TooLarge, header)
+    ELSE
+      INC(r.entries); INC(r.total, h.size);
+      fresh.content := D.Slice(r.data, start, h.size);
+      fresh.modified := h.modified; fresh.executable := h.executable; fresh.rawName := h.name;
+      IF ~D.Decode(h.name, fresh.name) THEN fresh.problem := A.BadEncoding
+      ELSE fresh.problem := Names.Judge(r.seen, fresh.name, fresh.kind = A.Folder, key); Names.Remember(r.seen, key)
+      END;
+      IF (fresh.kind = A.SymLink) OR (fresh.kind = A.HardLink) THEN Names.JudgeLink(fresh, h.link, r.seen, r.links, key) END;
+      entry := fresh; IF fresh.problem # A.Ok THEN status := A.Unsafe END
+    END
+  END;
+  IF r.state = Ended THEN status := r.status END
+RETURN status
+END ReadEntry;
+
+(** Read the next entry.
+
+    Ok: `entry` is complete and its name is safe. Unsafe: `entry` is complete, and `entry.problem` says why. The next
+    call goes on. Done: there are no more entries, and the archive ended properly. Any other status is a failure:
+    `entry` is unchanged, and every
+    later call returns the same.
+
+    A damaged archive can fail after good entries. If you need all or nothing, wait for Done before you act. *)
+PROCEDURE Next*(VAR r: Reader; VAR entry: A.Entry): INTEGER;
+VAR h: Header; e: Extension; status, at: INTEGER; found: BOOLEAN;
+BEGIN
+  found := FALSE; status := r.status;
+  IF r.state = Closed THEN status := A.InvalidState END;
+  WHILE (r.state = Reading) & ~found DO
+    IF LEN(r.data) - r.pos < Block THEN Fail(r, A.Truncated, LEN(r.data))
+    ELSIF r.data[r.pos] = 0 THEN
+      (* A header may begin with a NUL: its name is then empty or in an extension. *)
+      IF ~AllZero(r.data, r.pos, r.pos + Block, at) THEN found := TRUE
+      ELSIF e.any THEN Fail(r, A.Corrupt, r.pos)
+      ELSE CheckEnd(r)
+      END
+    ELSE found := TRUE
+    END;
+    IF found THEN
+      IF ~ReadHeader(r.data, r.pos, h) THEN Fail(r, A.Corrupt, r.pos)
+      ELSIF (h.type = ORD("x")) OR (h.type = ORD("g")) OR (h.type = ORD("L")) OR (h.type = ORD("K")) THEN
+        ReadExtension(r, h, e); found := FALSE
+      ELSE status := ReadEntry(r, h, e, entry)
+      END
+    END;
+    IF r.state = Ended THEN status := r.status END
+  END
+RETURN status
+END Next;
+
+(** The offset in the archive of what stopped Open or Next, or -1 if nothing did or if it has no place, such as InvalidRange. *)
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  at := -1; IF r.state = Ended THEN at := r.errorAt END
+RETURN at
+END ErrorAt;
+
+(** The same as Open with limits of your own. Archive.InvalidRange if one of them is negative. *)
+PROCEDURE OpenWith*(VAR r: Reader; data: BYTES; limits: A.Limits): INTEGER;
+VAR fresh: Reader; h: Header; at: INTEGER;
+BEGIN
+  fresh.data := data; fresh.limits := limits; fresh.state := Reading; fresh.errorAt := -1;
+  IF (limits.entries < 0) OR (limits.entryBytes < 0) OR (limits.totalBytes < 0) THEN
+    Fail(fresh, A.InvalidRange, -1)
+  ELSIF LEN(data) < Block THEN Fail(fresh, A.Truncated, LEN(data))
+  ELSIF ~AllZero(data, 0, Block, at) & ~ReadHeader(data, 0, h) THEN Fail(fresh, A.Corrupt, 0)
+  END;
+  r := fresh
+RETURN r.status
+END OpenWith;
+
+(** Start reading an archive, with the limits of Archive.Defaults. Only the first header is checked here, enough to notice data of
+    another format. After a failure Next returns the same status, and ErrorAt gives the place. *)
+PROCEDURE Open*(VAR r: Reader; data: BYTES): INTEGER;
+VAR limits: A.Limits;
+BEGIN A.Defaults(limits)
+RETURN OpenWith(r, data, limits)
+END Open;
+
+(** Read the one entry whose name is exactly `name`, with the limits of Archive.Defaults. The whole archive is read, so a failure
+    anywhere in it is returned.
+
+    Archive.Missing: there is none. Archive.Several: more than one has exactly this name. Archive.Unsafe is as for Next, and `entry` is set.
+    After Ok it is set too, and after everything else it is what it was. *)
+PROCEDURE Find*(data: BYTES; name: STRING; VAR entry: A.Entry): INTEGER;
+VAR r: Reader; item, match: A.Entry; status, matches: INTEGER;
+BEGIN
+  matches := 0; status := Open(r, data);
+  WHILE (status = A.Ok) OR (status = A.Unsafe) DO
+    status := Next(r, item);
+    IF ((status = A.Ok) OR (status = A.Unsafe)) & (item.name = name) & (item.problem # A.BadEncoding) THEN
+      INC(matches); match := item
+    END
+  END;
+  IF status = A.Done THEN
+    IF matches = 0 THEN status := A.Missing
+    ELSIF matches > 1 THEN status := A.Several
+    ELSE
+      entry := match;
+      IF match.problem = A.Ok THEN status := A.Ok ELSE status := A.Unsafe END
+    END
+  END
+RETURN status
+END Find;
+
+(* ---- Writing ---- *)
+
+PROCEDURE PutText(VAR block: ARRAY OF BYTE; at: INTEGER; text: BYTES; start, count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO block[at + i] := text[start + i] END
+END PutText;
+
+(* width digits. The byte after them stays NUL. *)
+PROCEDURE PutOctal(VAR block: ARRAY OF BYTE; at, width, value: INTEGER);
+BEGIN
+  WHILE width > 0 DO DEC(width); block[at + width] := 48 + value MOD 8; value := value DIV 8 END
+END PutOctal;
+
+(* Where to cut a name so that both parts fit: the slash itself is not stored. 0 if it fits
+   whole, -1 if there is no such place. *)
+PROCEDURE Cut(name: BYTES): INTEGER;
+VAR i, cut: INTEGER;
+BEGIN
+  cut := -1;
+  IF LEN(name) <= 100 THEN cut := 0
+  ELSE
+    i := LEN(name) - 101;
+    WHILE (cut < 0) & (i <= 155) & (i < LEN(name) - 1) DO   (* LIMITS.md#what-a-tar-can-hold *)
+      IF (name[i] = 47) & (i > 0) THEN cut := i END;
+      INC(i)
+    END
+  END
+RETURN cut
+END Cut;
+
+PROCEDURE Plain(name: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(name)) & (name[i] < 128) DO INC(i) END
+RETURN i = LEN(name)
+END Plain;
+
+PROCEDURE PutHeader(VAR w: Writer; name: BYTES; type: CHAR; mode, size, modified: INTEGER);
+VAR block: ARRAY Block OF BYTE; cut, i, sum: INTEGER;
+BEGIN
+  cut := Cut(name);
+  IF cut < 0 THEN PutText(block, 0, name, 0, 100)   (* LIMITS.md#what-a-tar-can-hold *)
+  ELSIF cut = 0 THEN PutText(block, 0, name, 0, LEN(name))
+  ELSE PutText(block, 345, name, 0, cut); PutText(block, 0, name, cut + 1, LEN(name) - cut - 1)
+  END;
+  PutOctal(block, 100, 7, mode); PutOctal(block, 108, 7, 0); PutOctal(block, 116, 7, 0);
+  PutOctal(block, 124, 11, size); PutOctal(block, 136, 11, modified);
+  block[156] := ORD(type);
+  PutText(block, 257, Text.Encode("ustar\u{0}00"), 0, 8);   (* LIMITS.md#fixed-by-the-formats *)
+  sum := 8 * 32; FOR i := 0 TO Block - 1 DO INC(sum, block[i]) END;
+  PutOctal(block, 148, 6, sum); block[155] := 32;
+  D.Append(w.body, BYTES(block))
+END PutHeader;
+
+PROCEDURE PutContent(VAR w: Writer; content: BYTES);
+VAR zero: ARRAY Block OF BYTE;
+BEGIN
+  D.Append(w.body, content); D.Append(w.body, D.Freeze(zero, (-LEN(content)) MOD Block))
+END PutContent;
+
+(* One pax record. Its length counts its own digits. *)
+PROCEDURE PathRecord(name: BYTES): BYTES;
+VAR size, total: INTEGER;
+BEGIN
+  size := LEN(name) + 7; total := size;
+  WHILE total # size + LEN(Text.FromInt(total)) DO total := size + LEN(Text.FromInt(total)) END
+RETURN Text.Encode(Text.FromInt(total) + " path=") + name + Text.Encode("\n")
+END PathRecord;
+
+(** Add an entry with its own `modified` and `executable`. Its `kind` has to be File or Folder; all others are Unsupported. The
+    name has to be safe and new; otherwise the result is its problem, such as Archive.Duplicate.
+
+    InvalidRange: a folder has content, or the time is negative or after the year 2242. TooLarge: the content is over 8 GiB.
+    `problem`, `rawName` and `target` are ignored.
+
+    If the result is not Ok, nothing is added and no name is used up, so a repaired entry can follow. *)
+PROCEDURE AddEntry*(VAR w: Writer; entry: A.Entry): INTEGER;
+VAR status, mode: INTEGER; name, record, key: BYTES; type: CHAR; text: STRING;
+BEGIN
+  text := entry.name; type := "0"; mode := 420;                               (* 644 octal *)
+  IF entry.kind = A.Folder THEN
+    type := "5"; mode := 493;                                                 (* 755 octal *)
+    IF ~Text.EndsWith(text, "/") & (text # "") THEN text := text + "/" END
+  ELSIF entry.executable THEN mode := 493
+  END;
+  IF (entry.kind # A.File) & (entry.kind # A.Folder) THEN status := A.Unsupported
+  ELSIF (entry.kind = A.Folder) & (LEN(entry.content) > 0) THEN status := A.InvalidRange
+  ELSIF (entry.modified < 0) OR (entry.modified > MaxOctal) THEN status := A.InvalidRange
+  ELSIF LEN(entry.content) > MaxOctal THEN status := A.TooLarge
+  ELSE status := Names.Judge(w.seen, text, entry.kind = A.Folder, key)
+  END;
+  IF status = A.Ok THEN
+    Names.Remember(w.seen, key);
+    name := D.Encoded(text);
+    IF (Cut(name) < 0) OR ~Plain(name) THEN
+      record := PathRecord(name);
+      PutHeader(w, Text.Encode("././@PaxHeader"), "x", 420, LEN(record), 0);
+      PutContent(w, record)
+    END;
+    PutHeader(w, name, type, mode, LEN(entry.content), entry.modified);
+    PutContent(w, entry.content)
+  END
+RETURN status
+END AddEntry;
+
+(** Add a file. The name has to be safe and new; otherwise the result is its problem, such as Archive.Duplicate. Other
+    failures are those of AddEntry, and nothing is added then. *)
+PROCEDURE Add*(VAR w: Writer; name: STRING; content: BYTES): INTEGER;
+VAR entry: A.Entry;
+BEGIN entry.name := name; entry.kind := A.File; entry.content := content; entry.modified := w.modified
+RETURN AddEntry(w, entry)
+END Add;
+
+(** Add an empty folder. Folders with files in them need no entry of their own. The name has to be safe and new; otherwise the
+    result is its problem, such as Archive.Duplicate. Other failures are those of AddEntry, and nothing is added then. *)
+PROCEDURE AddFolder*(VAR w: Writer; name: STRING): INTEGER;
+VAR entry: A.Entry;
+BEGIN entry.name := name; entry.kind := A.Folder; entry.modified := w.modified
+RETURN AddEntry(w, entry)
+END AddFolder;
+
+(** The complete archive. `w` is unchanged and can take more entries. *)
+PROCEDURE Finish*(w: Writer): BYTES;
+VAR zero: ARRAY 2 * Block OF BYTE;   (* LIMITS.md#fixed-by-the-formats *)
+RETURN w.body + BYTES(zero)
+END Finish;
+END Archive.Tar.

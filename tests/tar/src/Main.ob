@@ -1,0 +1,374 @@
+MODULE Main;
+(* TAR archives built by hand: limits, damage and hostile headers. *)
+IMPORT A := Archive, Tar := Archive.Tar, Text, M := Bytes.Managed;
+
+CONST Block = 512;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR a: ARRAY 65536 OF BYTE; i: INTEGER; part: BYTES;
+BEGIN
+  FOR i := 0 TO count - 1 DO a[i] := data[start + i] END;
+  ASSERT(M.Freeze(a, count, part) = M.Ok)
+RETURN part
+END Part;
+
+PROCEDURE Patch(data: BYTES; at: INTEGER; with: BYTES): BYTES;
+RETURN Part(data, 0, at) + with + Part(data, at + LEN(with), LEN(data) - at - LEN(with))
+END Patch;
+
+(* Set the checksum of the first header right. *)
+PROCEDURE Fix(data: BYTES): BYTES;
+VAR i, sum: INTEGER; digits: STRING;
+BEGIN
+  sum := 8 * 32;
+  FOR i := 0 TO Block - 1 DO IF (i < 148) OR (i >= 156) THEN INC(sum, data[i]) END END;
+  FOR i := 1 TO 6 DO digits := STR(CHR(48 + sum MOD 8)) + digits; sum := sum DIV 8 END
+RETURN Patch(data, 148, Text.Encode(digits + "\u{0} "))
+END Fix;
+
+PROCEDURE Zeros(count: INTEGER): BYTES;
+VAR a: ARRAY 4096 OF BYTE; value: BYTES;
+BEGIN ASSERT(M.Freeze(a, count, value) = M.Ok)
+RETURN value
+END Zeros;
+
+(* One header with any name and type, and content behind it. *)
+PROCEDURE Raw(name: STRING; type: CHAR; content: STRING): BYTES;
+VAR w: Tar.Writer; data: BYTES;
+BEGIN
+  ASSERT(Tar.Add(w, "x", Text.Encode(content)) = A.Ok);
+  data := Tar.Finish(w); data := Part(data, 0, LEN(data) - 2 * Block);
+  data := Patch(data, 0, Text.Encode(name));
+  IF name = "" THEN data := Patch(data, 0, Zeros(1)) END
+RETURN Fix(Patch(data, 156, Text.Encode(STR(type))))
+END Raw;
+
+PROCEDURE End(): BYTES;
+RETURN Zeros(1024)
+END End;
+
+(* What reading says: for each entry its status, kind, name, target and size, then the last
+   status and place. *)
+PROCEDURE Told(data: BYTES): STRING;
+VAR r: Tar.Reader; e, last: A.Entry; status: INTEGER; said: STRING;
+BEGIN
+  status := Tar.Open(r, data); IF status = A.Ok THEN status := Tar.Next(r, e) END;
+  WHILE (status = A.Ok) OR (status = A.Unsafe) DO
+    said := said + (Text.FromInt(e.problem) + " " + Text.FromInt(e.kind) + " " + e.name + ">" + e.target
+      + " " + Text.FromInt(LEN(e.content)) + "; ");
+    ASSERT((status = A.Ok) = (e.problem = A.Ok));
+    last := e; status := Tar.Next(r, e)
+  END;
+  (* A failure repeats and touches nothing. *)
+  ASSERT((Tar.Next(r, e) = status) & (e.name = last.name) & (e.content = last.content) & (e.problem = last.problem));
+  ASSERT((status = A.Done) = (Tar.ErrorAt(r) = -1))
+RETURN said + Text.FromInt(status) + "@" + Text.FromInt(Tar.ErrorAt(r))
+END Told;
+
+PROCEDURE Says(data: BYTES; wanted: STRING): BOOLEAN;
+RETURN Told(data) = wanted
+END Says;
+
+PROCEDURE TestWriter;
+VAR w, again: Tar.Writer; r: Tar.Reader; e, back: A.Entry; first: BYTES;
+BEGIN
+  ASSERT(LEN(Tar.Finish(w)) = 1024); ASSERT(Says(Tar.Finish(w), "1@-1"));
+  ASSERT((Tar.Add(w, "a", Text.Encode("one")) = A.Ok) & (Tar.Add(again, "a", Text.Encode("one")) = A.Ok));
+  first := Tar.Finish(w); ASSERT((first = Tar.Finish(w)) & (first = Tar.Finish(again)));
+  ASSERT(Tar.Open(r, first) = A.Ok); ASSERT((Tar.Next(r, back) = A.Ok) & (back.modified = 0) & ~back.executable);
+  e.name := "run"; e.executable := TRUE; e.modified := 1234567890; e.content := Text.Encode("two");
+  e.target := "ignored"; e.problem := A.Corrupt;
+  ASSERT(Tar.AddEntry(w, e) = A.Unsupported); e.kind := A.File; ASSERT(Tar.AddEntry(w, e) = A.Ok);   (* a new entry has no kind *)
+  w.modified := 77; ASSERT(Tar.Add(w, "late", e.content) = A.Ok); ASSERT(Tar.AddFolder(w, "d") = A.Ok);
+  ASSERT(Tar.Open(r, Tar.Finish(w)) = A.Ok); ASSERT(Tar.Next(r, back) = A.Ok);
+  ASSERT((Tar.Next(r, back) = A.Ok) & (back.name = "run") & back.executable & (back.modified = 1234567890));
+  ASSERT((back.content = e.content) & (back.target = "") & (back.rawName = Text.Encode("run")));
+  ASSERT((Tar.Next(r, back) = A.Ok) & (back.modified = 77) & ~back.executable);
+  ASSERT((Tar.Next(r, back) = A.Ok) & (back.name = "d/") & (back.kind = A.Folder) & (back.modified = 77));
+  ASSERT(Tar.Next(r, back) = A.Done);
+  (* What cannot be written leaves the archive as it was. *)
+  first := Tar.Finish(w); e.name := "new";
+  e.modified := -1; ASSERT(Tar.AddEntry(w, e) = A.InvalidRange);
+  e.modified := 8589934592; ASSERT(Tar.AddEntry(w, e) = A.InvalidRange);
+  e.modified := 0; e.kind := A.SymLink; ASSERT(Tar.AddEntry(w, e) = A.Unsupported);
+  e.kind := A.Folder; ASSERT(Tar.AddEntry(w, e) = A.InvalidRange);
+  e.kind := A.File; e.name := "../new"; ASSERT(Tar.AddEntry(w, e) = A.ParentPath);
+  ASSERT(Tar.Finish(w) = first);
+  e.name := "new"; e.modified := 8589934591; ASSERT(Tar.AddEntry(w, e) = A.Ok);
+  ASSERT((Tar.Find(Tar.Finish(w), "new", back) = A.Ok) & (back.modified = 8589934591))
+END TestWriter;
+
+PROCEDURE TestDamage;
+VAR w: Tar.Writer; r: Tar.Reader; e: A.Entry; data: BYTES; i, status, entries: INTEGER;
+BEGIN
+  ASSERT((Tar.Next(r, e) = A.InvalidState) & (Tar.ErrorAt(r) = -1));
+  ASSERT((Tar.Add(w, "a", Text.Encode("abc")) = A.Ok) & (Tar.Add(w, "b", Text.Encode("d")) = A.Ok));
+  data := Tar.Finish(w); ASSERT(LEN(data) = 3072);
+  ASSERT(Says(data, "0 101 a> 3; 0 101 b> 1; 1@-1"));
+  (* Cut anywhere, and the end is missed. *)
+  FOR i := 0 TO LEN(data) - 1 DO
+    status := Tar.Open(r, Part(data, 0, i)); entries := 0;
+    IF status = A.Ok THEN status := Tar.Next(r, e) END;
+    WHILE status = A.Ok DO INC(entries); status := Tar.Next(r, e) END;
+    ASSERT((status = A.Truncated) & (Tar.ErrorAt(r) = i) & (entries = i DIV 1024))
+  END;
+  ASSERT(Says(data + Zeros(700), "0 101 a> 3; 0 101 b> 1; 1@-1"));
+  ASSERT(Says(data + Zeros(700) + Text.Encode("x"), "0 101 a> 3; 0 101 b> 1; 16@3772"));
+  ASSERT(Says(Patch(data, 2600, Text.Encode("x")), "0 101 a> 3; 0 101 b> 1; 14@2600"));
+  ASSERT(Says(Patch(data, 2048, Text.Encode("x")), "0 101 a> 3; 0 101 b> 1; 14@2048"));
+  (* Every byte of a header is covered by its checksum. *)
+  FOR i := 0 TO Block - 1 DO
+    IF (i < 148) OR (i >= 154) THEN
+      IF (i < 148) OR (i > 155) THEN ASSERT(Says(Patch(data, i, Text.Encode(STR(CHR((data[i] + 1) MOD 128)))), "14@0")) END
+    END
+  END;
+  ASSERT(Says(Patch(data, 1024, Text.Encode("c")), "0 101 a> 3; 14@1024"));
+  ASSERT(Says(Text.Encode("this is not an archive"), "13@22"));
+  ASSERT(Says(Text.Encode("not an archive") + End(), "14@0"))
+END TestDamage;
+
+(* The size field of one entry, as text of twelve bytes. *)
+PROCEDURE Sized(field: BYTES; wanted: STRING): BOOLEAN;
+VAR data: BYTES;
+BEGIN data := Raw("a", "0", "hello") + End()
+RETURN Says(Fix(Patch(data, 124, field)), wanted)
+END Sized;
+
+PROCEDURE Wide(high: INTEGER; low: INTEGER): BYTES;
+VAR a: ARRAY 12 OF BYTE; i: INTEGER;
+BEGIN
+  FOR i := 11 TO 1 BY -1 DO a[i] := low MOD 256; low := low DIV 256 END; a[0] := high
+RETURN BYTES(a)
+END Wide;
+
+PROCEDURE TestSizes;
+VAR nines: ARRAY 12 OF BYTE; i: INTEGER;
+BEGIN
+  ASSERT(Sized(Text.Encode("00000000005\u{0}"), "0 101 a> 5; 1@-1"));
+  ASSERT(Sized(Text.Encode("         5 \u{0}"), "0 101 a> 5; 1@-1") & Sized(Text.Encode("000000000005"), "0 101 a> 5; 1@-1"));
+  ASSERT(Sized(Wide(128, 5), "0 101 a> 5; 1@-1"));
+  ASSERT(Sized(Text.Encode("00000000008\u{0}"), "14@0") & Sized(Text.Encode("0000005 005\u{0}"), "14@0"));
+  ASSERT(Sized(Text.Encode("-0000000005\u{0}"), "14@0") & Sized(Text.Encode("0x000000005\u{0}"), "14@0"));
+  (* Lies: far more than there is, more than an INTEGER can hold, less than nothing. *)
+  ASSERT(Sized(Text.Encode("77777777777\u{0}"), "13@2048") & Sized(Wide(128, 4611686018427387904), "13@2048"));
+  FOR i := 0 TO 11 DO nines[i] := 255 END; ASSERT(Sized(BYTES(nines), "14@0"));
+  nines[0] := 128; ASSERT(Sized(BYTES(nines), "14@0"));
+  ASSERT(Sized(Wide(129, 5), "14@0"));
+  (* A size that swallows the end of the archive. *)
+  ASSERT(Sized(Text.Encode("00000003000\u{0}"), "0 101 a> 1536; 13@2048"));
+  ASSERT(Sized(Text.Encode("00000003001\u{0}"), "13@2048"))
+END TestSizes;
+
+PROCEDURE Limited(entries, entry, total: INTEGER): STRING;
+VAR w: Tar.Writer; r: Tar.Reader; e: A.Entry; limits: A.Limits; status, count: INTEGER;
+BEGIN
+  ASSERT((Tar.Add(w, "a", Text.Encode("abc")) = A.Ok) & (Tar.Add(w, "b", Text.Encode("defg")) = A.Ok));
+  limits.entries := entries; limits.entryBytes := entry; limits.totalBytes := total; count := 0;
+  status := Tar.OpenWith(r, Tar.Finish(w), limits);
+  IF status = A.Ok THEN status := Tar.Next(r, e) END;
+  WHILE status = A.Ok DO INC(count); status := Tar.Next(r, e) END
+RETURN Text.FromInt(count) + " " + Text.FromInt(status) + "@" + Text.FromInt(Tar.ErrorAt(r))
+END Limited;
+
+PROCEDURE TestLimits;
+VAR r: Tar.Reader; e: A.Entry; limits: A.Limits;
+BEGIN
+  ASSERT((Limited(2, 4, 7) = "2 1@-1") & (Limited(1, 4, 7) = "1 12@1024") & (Limited(0, 4, 7) = "0 12@0"));
+  ASSERT((Limited(2, 3, 7) = "1 12@1024") & (Limited(2, 2, 7) = "0 12@0"));
+  ASSERT((Limited(2, 4, 6) = "1 12@1024") & (Limited(2, 4, 2) = "0 12@0"));
+  ASSERT((Limited(-1, 4, 7) = "0 10@-1") & (Limited(2, -1, 7) = "0 10@-1") & (Limited(2, 4, -1) = "0 10@-1"));
+  A.Defaults(limits);
+  ASSERT((limits.entries = 65535) & (limits.entryBytes = 67108864) & (limits.totalBytes = 268435456));
+  (* An extension header counts as content too. *)
+  limits.entryBytes := 9;
+  ASSERT(Tar.OpenWith(r, Raw("x", "x", "10 path=a\n") + Raw("b", "0", "") + End(), limits) = A.Ok);
+  ASSERT((Tar.Next(r, e) = A.TooLarge) & (Tar.ErrorAt(r) = 0))
+END TestLimits;
+
+PROCEDURE TestKinds;
+VAR link: BYTES;
+BEGIN
+  link := Fix(Patch(Raw("l", "2", ""), 157, Text.Encode("../../etc/passwd")));
+  ASSERT(Says(link + Raw("l/x", "0", "root") + End(), "210 103 l>../../etc/passwd 0; 208 101 l/x> 4; 1@-1"));
+  ASSERT(Says(Fix(Patch(link, 156, Text.Encode("1"))) + End(), "210 104 l>../../etc/passwd 0; 1@-1"));
+  ASSERT(Says(Raw("c", "3", "") + Raw("b", "4", "") + Raw("p", "6", "") + End(), "0 105 c> 0; 0 105 b> 0; 0 105 p> 0; 1@-1"));
+  ASSERT(Says(Raw("d", "5", "") + Raw("e/", "0", "") + Raw("f", "7", "x") + End(), "0 102 d> 0; 201 101 e/> 0; 0 101 f> 1; 1@-1"));
+  ASSERT(Says(Raw("d/", "\u{0}", "") + Raw("e", "\u{0}", "x") + End(), "0 102 d/> 0; 0 101 e> 1; 1@-1"));
+  (* Content that some programs skip and others read as headers. *)
+  ASSERT(Says(Raw("l", "2", "x") + End(), "15@0") & Says(Raw("l", "1", "x") + End(), "15@0"));
+  ASSERT(Says(Raw("d", "5", "x") + End(), "15@0") & Says(Raw("d", "3", "x") + End(), "15@0"));
+  ASSERT(Says(Raw("a", "0", "") + Raw("s", "S", "") + End(), "0 101 a> 0; 15@512") & Says(Raw("v", "V", "") + End(), "15@0"))
+END TestKinds;
+
+(* Where a link leads, as its text says. Its name decides how often it may go up; a hard link counts from the top. *)
+PROCEDURE TestTargets;
+VAR long: STRING;
+
+  PROCEDURE Leads(name, target: STRING; type: CHAR; problem: INTEGER): BOOLEAN;
+  VAR data: BYTES; kind: INTEGER;
+  BEGIN
+    IF type = "1" THEN kind := A.HardLink ELSE kind := A.SymLink END;
+    data := Fix(Patch(Raw(name, type, ""), 157, Text.Encode(target)))
+  RETURN Says(data + End(), Text.FromInt(problem) + " " + Text.FromInt(kind) + " " + name + ">" + target + " 0; 1@-1")
+  END Leads;
+
+BEGIN
+  ASSERT(Leads("l", "x", "2", A.Ok) & Leads("l", "./x/y/", "2", A.Ok) & Leads("l", ".", "2", A.Ok) & Leads("l", "", "2", A.Ok));
+  ASSERT(Leads("l", "../x", "2", A.OutsideTarget) & Leads("l", "..", "2", A.OutsideTarget) & Leads("./l", "../x", "2", A.OutsideTarget));
+  ASSERT(Leads("a/l", "../x", "2", A.Ok) & Leads("a//l", "../../x", "2", A.OutsideTarget) & Leads("a/b/l", "../../x", "2", A.Ok));
+  ASSERT(Leads("a/b/l", ".././../x", "2", A.Ok) & Leads("a/b/l", "../../../x", "2", A.OutsideTarget));
+  ASSERT(Leads("l", "/etc/x", "2", A.OutsideTarget) & Leads("a/l", "\\x", "2", A.OutsideTarget) & Leads("a/l", "C:x", "2", A.OutsideTarget));
+  ASSERT(Leads("a/l", "..\\x", "2", A.Ok) & Leads("l", "..\\x", "2", A.OutsideTarget) & Leads("a/l", "..\\..\\x", "2", A.OutsideTarget));
+  (* A part of dots can be a parent on Windows. *)
+  ASSERT(Leads("a/b/l", ".. /x", "2", A.OutsideTarget) & Leads("a/b/l", ".../x", "2", A.OutsideTarget) & Leads("l", "..x/y..", "2", A.Ok));
+  (* With m -> ../.. in a/b, the second would lead out through m, although it goes up only as often as down. *)
+  ASSERT(Leads("a/l", "b/x", "2", A.Ok) & Leads("a/l", "b/m/../x", "2", A.OutsideTarget) & Leads("l", "a/..", "2", A.OutsideTarget));
+  ASSERT(Leads("a/b/h", "../x", "1", A.OutsideTarget) & Leads("h", "/x", "1", A.OutsideTarget) & Leads("h", "", "1", A.OutsideTarget));
+  (* On POSIX the backslash is part of the name, so this link lies in no folder. The worse problem is the one reported. *)
+  ASSERT(Leads("a\\l", "x", "2", A.NotPortable) & Leads("a\\l", "../x", "2", A.OutsideTarget) & Leads("../l", "../../x", "2", A.ParentPath));
+  ASSERT(Leads("a/. /l", "../../x", "2", A.OutsideTarget));
+  long := "x"; WHILE LEN(long) < 90 DO long := long + "/x" END; ASSERT(Leads("l", long, "2", A.Ok))
+END TestTargets;
+
+(* A hard link is one more name for an earlier entry. If that is a symbolic link, the new name leads somewhere else, seen from its own
+   folder. The names and targets alternate; the link is hard unless the target begins with a star. *)
+PROCEDURE TestHardLinks;
+
+  PROCEDURE Chain(links, problems: STRING): BOOLEAN;
+  VAR data: BYTES; part: ARRAY 12 OF STRING; r: Tar.Reader; e: A.Entry; status, n, i: INTEGER; said: STRING; type: CHAR;
+  BEGIN
+    n := 0; FOR i := 0 TO LEN(links) - 1 DO IF links[i] = " " THEN INC(n) ELSE part[n] := part[n] + STR(links[i]) END END;
+    data := Raw("d/f", "0", "one") + Raw("d/g/", "5", "");
+    FOR i := 0 TO n BY 2 DO
+      type := "1"; IF part[i + 1][0] = "*" THEN type := "2"; ASSERT(Text.Substr(part[i + 1], 1, LEN(part[i + 1]) - 1, part[i + 1])) END;
+      data := data + Fix(Patch(Raw(part[i], type, ""), 157, Text.Encode(part[i + 1])))
+    END;
+    ASSERT(Tar.Open(r, data + End()) = A.Ok); ASSERT((Tar.Next(r, e) = A.Ok) & (Tar.Next(r, e) = A.Ok)); status := Tar.Next(r, e);
+    WHILE status # A.Done DO
+      IF status = A.Ok THEN said := said + "." ELSIF e.problem = A.OutsideTarget THEN said := said + "o" ELSE said := said + "?" END;
+      status := Tar.Next(r, e)
+    END
+  RETURN said = problems
+  END Chain;
+
+BEGIN
+  ASSERT(Chain("h d/f a/b/h ./d//f k h K2 A/B/H", "...."));                       (* files, also through another hard link *)
+  ASSERT(Chain("a/b/s *../.. t a/b/s u *t/evil", ".o."));                       (* out from the top, though not from a/b *)
+  ASSERT(Chain("a/b/s *../.. a/b/t a/b/s c/d/t a/b/s c/t a/b/s", "...o"));       (* from its own place *)
+  ASSERT(Chain("a/b/s *../.. a/b/t a/b/s c/d/e/v a/b/t w c/d/e/v", "...o"));     (* a chain *)
+  ASSERT(Chain("s *../x t s a/b/u t", "ooo"));                                    (* what is refused is not there to link to *)
+  ASSERT(Chain("t a/b/s a/b/s *../..", "o."));                                    (* the target comes later *)
+  ASSERT(Chain("a/b/s *../.. T A/B/S", ".o") & Chain("a/\u{e9} *.. t a/\u{c9}", ".o"));   (* another spelling *)
+  ASSERT(Chain("l *d h l/f", ".o") & Chain("h d/g k d h2 h2", "ooo"));        (* through a link, a folder, itself *)
+  ASSERT(Chain("s *x t s", "..") & Chain("s * t s", ".."))
+END TestHardLinks;
+
+(* The default limit of one entry stops a large one before its content is copied, and a program can raise it. *)
+PROCEDURE TestDefaultLimit;
+VAR w: Tar.Writer; r: Tar.Reader; e: A.Entry; limits: A.Limits; content: BYTES;
+BEGIN
+  content := Zeros(1); WHILE LEN(content) < 67108864 DO content := content + content END; content := content + Zeros(1);
+  ASSERT(Tar.Add(w, "big", content) = A.Ok);
+  ASSERT(Tar.Open(r, Tar.Finish(w)) = A.Ok); ASSERT((Tar.Next(r, e) = A.TooLarge) & (LEN(e.content) = 0));
+  A.Defaults(limits); INC(limits.entryBytes);
+  ASSERT(Tar.OpenWith(r, Tar.Finish(w), limits) = A.Ok); ASSERT((Tar.Next(r, e) = A.Ok) & (LEN(e.content) = 67108865))
+END TestDefaultLimit;
+
+PROCEDURE TestNames;
+VAR a: ARRAY 2 OF BYTE; data: BYTES;
+BEGIN
+  ASSERT(Says(Raw("../escape", "0", "x") + Raw("ok", "0", "y") + End(), "203 101 ../escape> 1; 0 101 ok> 1; 1@-1"));
+  ASSERT(Says(Raw("/etc/x", "0", "") + Raw("a/..\\x", "0", "") + Raw("C:\\x", "5", "") + End(),
+    "202 101 /etc/x> 0; 203 101 a/..\\x> 0; 202 102 C:\\x> 0; 1@-1"));
+  ASSERT(Says(Raw("A", "0", "") + Raw("./a", "0", "") + Raw("a/b", "5", "") + Raw("nul", "0", "") + End(),
+    "0 101 A> 0; 207 101 ./a> 0; 208 102 a/b> 0; 209 101 nul> 0; 1@-1"));
+  (* A name that is only not portable still counts for later entries. *)
+  ASSERT(Says(Raw("a:", "0", "") + Raw("nul", "0", "") + Raw("NUL", "0", "") + End(),
+    "202 101 a:> 0; 209 101 nul> 0; 207 101 NUL> 0; 1@-1"));
+  ASSERT(Says(Raw("", "0", "x") + End(), "201 101 > 1; 1@-1") & Says(Raw("./", "5", "") + End(), "0 102 ./> 0; 1@-1"));
+  a[0] := 255; a[1] := 65; data := Fix(Patch(Raw("xxx", "0", "q"), 0, BYTES(a)));
+  ASSERT(Says(data + End(), "205 101 > 1; 1@-1"));
+  data := Fix(Patch(Raw("l", "2", ""), 157, BYTES(a)));
+  ASSERT(Says(data + End(), "205 103 l> 0; 1@-1"))
+END TestNames;
+
+(* pax records before a file named b with content "hello". *)
+PROCEDURE Pax(records, wanted: STRING): BOOLEAN;
+RETURN Says(Raw("h", "x", records) + Raw("b", "0", "hello") + End(), wanted)
+END Pax;
+
+PROCEDURE TestExtensions;
+VAR long: STRING; r: Tar.Reader; e: A.Entry; i: INTEGER; global, file: BYTES;
+BEGIN
+  file := Raw("b", "0", "hello");
+  ASSERT(Pax("", "0 101 b> 5; 1@-1") & Pax("10 path=a\n", "0 101 a> 5; 1@-1") & Pax("12 comment=\n", "0 101 b> 5; 1@-1"));
+  ASSERT(Pax("10 path=a\n10 path=c\n", "0 101 c> 5; 1@-1") & Pax("8 path=\n", "201 101 > 5; 1@-1") );
+  ASSERT(Pax("11 path=/a\n", "202 101 /a> 5; 1@-1") & Pax("13 path=../a\n", "203 101 ../a> 5; 1@-1"));
+  ASSERT(Pax("12 path=a\u{0}b\n", "204 101 a\u{0}b> 5; 1@-1") & Pax("17 path=a\n11 x=y\n", "204 101 a\n11 x=y> 5; 1@-1"));
+  (* The size in a record is the one that counts, so what the header hides is not read as entries. *)
+  ASSERT(Pax("10 size=3\n", "0 101 b> 3; 1@-1") & Pax("13 size=1000\n", "0 101 b> 1000; 13@3072"));
+  ASSERT(Pax("13 size=2000\n", "13@3072"));
+  ASSERT(Pax("11 size=-1\n", "14@512") & Pax("8 size=\n", "14@512") & Pax("29 size=99999999999999999999\n", "14@512"));
+  ASSERT(Pax("10 path=a\n11 path=c\n", "14@522") & Pax("9 path=a\n", "0 101 a> 5; 1@-1") & Pax("8 path=a\n", "14@512") & Pax("10 path=a", "14@512"));
+  ASSERT(Pax("99 path=a\n", "14@512") & Pax("path=a\n", "14@512") & Pax("8 patha\n", "14@512") & Pax("5 =a\n", "14@512"));
+  ASSERT(Pax("0 \n", "14@512") & Pax("10path=ab\n", "14@512") & Pax(" 10 path=a\n", "14@512"));
+  ASSERT(Pax("22 GNU.sparse.major=1\n", "15@512"));
+  ASSERT(Says(Raw("h", "x", "14 linkpath=t\n") + Raw("l", "2", "") + End(), "0 103 l>t 0; 1@-1"));
+  (* A record is for one entry. A global one is for all, and only harmless ones are accepted. *)
+  ASSERT(Says(Raw("h", "x", "10 path=a\n") + file + file + End(), "0 101 a> 5; 0 101 b> 5; 1@-1"));
+  global := Raw("g", "g", "13 comment=x\n");
+  ASSERT(Says(global + Raw("h", "x", "10 path=a\n") + global + file + End(), "0 101 a> 5; 1@-1") & Says(global + End(), "1@-1"));
+  ASSERT(Says(Raw("g", "g", "10 path=a\n") + file + End(), "15@512"));
+  ASSERT(Says(Raw("h", "x", "10 path=a\n") + End(), "14@1024") & Says(Raw("h", "x", "10 path=a\n"), "13@1024"));
+  ASSERT(Says(Raw("h", "x", "10 path=a\n") + Raw("h", "x", "10 path=c\n") + file + End(), "14@1024"));
+  (* GNU long names. *)
+  FOR i := 1 TO 60 DO long := long + "abc/" END;
+  ASSERT(Says(Raw("././@LongLink", "L", long + "x\u{0}") + file + End(), "0 101 " + long + "x> 5; 1@-1"));
+  ASSERT(Says(Raw("k", "K", long + "\u{0}") + Raw("n", "L", "n\u{0}junk") + Raw("l", "2", "") + End(), "0 103 n>" + long + " 0; 1@-1"));
+  ASSERT(Says(Raw("n", "L", "n\u{0}") + Raw("n", "L", "m\u{0}") + file + End(), "14@1024"));
+  ASSERT(Says(Raw("h", "x", "10 path=a\n") + Raw("n", "L", "n\u{0}") + file + End(), "14@1024"));
+  ASSERT(Says(Raw("n", "L", "n\u{0}") + Raw("h", "x", "10 path=a\n") + file + End(), "14@1024"));
+  ASSERT(Says(Raw("n", "L", "n\u{0}") + End(), "14@1024"));
+  (* Times round down. *)
+  ASSERT(Tar.Open(r, Raw("h", "x", "13 mtime=1.9\n") + file + Raw("h", "x", "14 mtime=-1.5\n") + file + End()) = A.Ok);
+  ASSERT((Tar.Next(r, e) = A.Ok) & (e.modified = 1)); ASSERT((Tar.Next(r, e) = A.Unsafe) & (e.modified = -2));
+  ASSERT(Pax("12 mtime=1x\n", "14@512") & Pax("10 mtime=\n", "14@512"))
+END TestExtensions;
+
+(* Names around the edges of what ustar can hold come back whole. *)
+PROCEDURE TestLongNames;
+VAR w: Tar.Writer; r: Tar.Reader; e: A.Entry; n, k: INTEGER; name, tail: STRING;
+BEGIN
+  FOR n := 1 TO 254 DO tail := tail + "n" END;
+  FOR n := 90 TO 160 DO
+    FOR k := 0 TO 1 DO
+      ASSERT(Text.Substr(tail, 0, n, name)); name := Text.FromInt(n) + "/" + name;
+      IF k = 1 THEN name := "k" + name + "/" + Text.FromInt(n) + "\u{e9}" END;
+      ASSERT(Tar.Add(w, "p" + name, Text.Encode(name)) = A.Ok)
+    END;
+    IF n > 90 THEN ASSERT(Tar.Add(w, "q/" + name + "/long", Text.Encode(name)) = A.Ok) END
+  END;
+  ASSERT(Tar.Open(r, Tar.Finish(w)) = A.Ok); k := 0; n := Tar.Next(r, e);
+  WHILE n = A.Ok DO
+    ASSERT(Text.Decode(e.content, name, n) = 0);
+    ASSERT((e.name = "p" + name) OR (e.name = "q/" + name + "/long")); INC(k); n := Tar.Next(r, e)
+  END;
+  ASSERT((n = A.Done) & (k = 142 + 70))
+END TestLongNames;
+
+PROCEDURE TestFind;
+VAR e: A.Entry; data: BYTES;
+BEGIN
+  data := Raw("a", "0", "one") + Raw("../b", "0", "two") + Raw("a", "0", "three") + End();
+  e.name := "kept";
+  ASSERT((Tar.Find(data, "A", e) = A.Missing) & (Tar.Find(data, "a", e) = A.Several) & (e.name = "kept"));
+  ASSERT((Tar.Find(data, "../b", e) = A.Unsafe) & (e.content = Text.Encode("two")) & (e.problem = A.ParentPath));
+  ASSERT((Tar.Find(Part(data, 0, 3000), "../b", e) = A.Truncated) & (Tar.Find(End(), "a", e) = A.Missing));
+  ASSERT((Tar.Find(Raw("a", "0", "one") + End(), "a", e) = A.Ok) & (e.content = Text.Encode("one")))
+END TestFind;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  TestWriter; TestDamage; TestSizes; TestLimits; TestKinds; TestTargets; TestHardLinks; TestNames; TestDefaultLimit; TestExtensions; TestLongNames; TestFind
+RETURN 0 END main;
+END Main.

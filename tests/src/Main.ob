@@ -1,0 +1,205 @@
+MODULE Main;
+(* Names, what both formats promise alike, and every sentence of Describe. And the set of paths. *)
+IMPORT A := Archive, Tar := Archive.Tar, Zip := Archive.Zip, Paths := Archive.Paths, Text, Time, Random;
+
+PROCEDURE Is(name: STRING; status: INTEGER): BOOLEAN;
+RETURN A.CheckName(name) = status
+END Is;
+
+PROCEDURE Many(piece: STRING; count: INTEGER): STRING;
+VAR s: STRING;
+BEGIN WHILE count > 0 DO s := s + piece; DEC(count) END
+RETURN s
+END Many;
+
+PROCEDURE TestNames;
+BEGIN
+  ASSERT(Is("a", A.Ok) & Is("a/b/c.txt", A.Ok) & Is("a//b", A.Ok) & Is("./a", A.Ok) & Is("a/", A.Ok));
+  ASSERT(Is(".", A.Ok) & Is("./", A.Ok) & Is(".bashrc", A.Ok) & Is("a b", A.Ok) & Is(" a", A.Ok));
+  ASSERT(Is("..a", A.Ok) & Is("a..b", A.Ok) & Is("\u{e9}/\u{4e16}\u{1f600}", A.Ok));
+  ASSERT(Is("", A.EmptyName));
+  ASSERT(Is("/", A.AbsolutePath) & Is("/etc/passwd", A.AbsolutePath) & Is("//host/share/x", A.AbsolutePath));
+  ASSERT(Is("\\x", A.AbsolutePath) & Is("\\\\host\\share\\x", A.AbsolutePath) & Is("\\\\?\\C:\\x", A.AbsolutePath));
+  ASSERT(Is("C:\\x", A.AbsolutePath) & Is("c:/x", A.AbsolutePath) & Is("C:x", A.AbsolutePath) & Is("z:", A.AbsolutePath));
+  ASSERT(Is("..", A.ParentPath) & Is("../escape", A.ParentPath) & Is("a/../../b", A.ParentPath));
+  ASSERT(Is("a/..", A.ParentPath) & Is("a/../b", A.ParentPath) & Is("a/..\\x", A.ParentPath) & Is("a\\..\\..\\x", A.ParentPath));
+  ASSERT(Is(".. /x", A.ParentPath) & Is("a/... /x", A.ParentPath) & Is("a/..../x", A.ParentPath));
+  ASSERT(Is("a\u{0}b", A.BadCharacter) & Is("a\nb", A.BadCharacter) & Is("a/\u{7f}", A.BadCharacter));
+  ASSERT(Is("\u{85}", A.BadCharacter) & Is("a\u{1b}[2J", A.BadCharacter) & Is("a\u{a0}b", A.Ok));
+  ASSERT(Is("a\\b", A.NotPortable) & Is("a:b", A.AbsolutePath) & Is("ab:c", A.NotPortable) & Is("x/a:b", A.NotPortable));
+  ASSERT(Is("a?", A.NotPortable) & Is("a*b", A.NotPortable) & Is("a\"", A.NotPortable) & Is("<a", A.NotPortable));
+  ASSERT(Is("a>", A.NotPortable) & Is("a|b", A.NotPortable) & Is("a.", A.NotPortable) & Is("a /b", A.NotPortable));
+  ASSERT(Is("CON", A.NotPortable) & Is("a/nul.txt", A.NotPortable) & Is("Aux .c", A.NotPortable) & Is("prn/x", A.NotPortable));
+  ASSERT(Is("com1", A.NotPortable) & Is("LPT9.x.y", A.NotPortable) & Is("com\u{b9}", A.NotPortable) & Is("conin$", A.NotPortable));
+  ASSERT(Is("com", A.Ok) & Is("com10", A.Ok) & Is("console", A.Ok) & Is("xcon", A.Ok) & Is("a.con", A.Ok));
+  (* The most dangerous problem is the one reported. *)
+  ASSERT(Is("a?/b\n/..", A.ParentPath) & Is("a?/b\n", A.BadCharacter) & Is("/..", A.AbsolutePath))
+END TestNames;
+
+PROCEDURE TestLengths;
+VAR long: STRING;
+BEGIN
+  ASSERT(Is(Many("a", 255), A.Ok) & Is(Many("a", 256), A.NameTooLong) & Is("x/" + Many("a", 256), A.NameTooLong));
+  ASSERT(Is(Many("\u{e9}", 127) + "a", A.Ok) & Is(Many("\u{e9}", 128), A.NameTooLong));
+  long := Many("abcdefg/", 127) + "abcdefgh";
+  ASSERT((LEN(long) = A.MaxName) & Is(long, A.Ok) & Is(long + "i", A.NameTooLong));
+  ASSERT(Is(Many("\u{e9}bcdef/", 128), A.Ok) & Is(Many("\u{e9}bcdef/", 128) + "a", A.NameTooLong))
+END TestLengths;
+
+(* Both writers give the same answer about a name. *)
+PROCEDURE Both(VAR t: Tar.Writer; VAR z: Zip.Writer; name: STRING; folder: BOOLEAN; wanted: INTEGER): BOOLEAN;
+VAR a, b: INTEGER; none: BYTES;
+BEGIN
+  IF folder THEN a := Tar.AddFolder(t, name); b := Zip.AddFolder(z, name)
+  ELSE a := Tar.Add(t, name, none); b := Zip.Add(z, name, none)
+  END
+RETURN (a = wanted) & (b = wanted)
+END Both;
+
+PROCEDURE TestClashes;
+VAR t: Tar.Writer; z: Zip.Writer; before, after: BYTES; long: STRING;
+BEGIN
+  ASSERT(Both(t, z, "Read.me", FALSE, A.Ok) & Both(t, z, "read.ME", FALSE, A.Duplicate));
+  ASSERT(Both(t, z, "./read.me", FALSE, A.Duplicate) & Both(t, z, "read.me", TRUE, A.Conflict));
+  ASSERT(Both(t, z, "Read.me/x", FALSE, A.Conflict) & Both(t, z, "read.ME/x/y/z", TRUE, A.Conflict));
+  ASSERT(Both(t, z, "read.me.txt", FALSE, A.Ok) & Both(t, z, "read", FALSE, A.Ok) & Both(t, z, "read!", FALSE, A.Ok));
+  ASSERT(Both(t, z, "d/e/f", FALSE, A.Ok) & Both(t, z, "D/E", FALSE, A.Conflict) & Both(t, z, "d", FALSE, A.Conflict));
+  ASSERT(Both(t, z, "d/e", TRUE, A.Ok) & Both(t, z, "d//./E/", TRUE, A.Duplicate) & Both(t, z, "d/e", FALSE, A.Conflict));
+  ASSERT(Both(t, z, "d", TRUE, A.Ok) & Both(t, z, "d/g", FALSE, A.Ok) & Both(t, z, "d!/e", FALSE, A.Ok));
+  (* Whether two spellings with other letters than ASCII are one name is for the file system to say. *)
+  ASSERT(Both(t, z, "caf\u{e9}", FALSE, A.Ok) & Both(t, z, "cafe\u{301}", FALSE, A.Ok) & Both(t, z, "caf\u{c9}", FALSE, A.Ok));
+  ASSERT(Both(t, z, "CAF\u{e9}", FALSE, A.Duplicate) & Both(t, z, "caf\u{e9}/a", FALSE, A.Conflict));
+  (* Nearly the longest name there can be. *)
+  long := Many(Many("\u{390}", 127) + "/", 4);
+  ASSERT((Text.UTF8Length(long) = 1020) & Both(t, z, long + "a", FALSE, A.Ok) & Both(t, z, long + "A", FALSE, A.Duplicate));
+  (* The folder extracted to is always there, and is not a file. *)
+  ASSERT(Both(t, z, ".", TRUE, A.Ok) & Both(t, z, ".", TRUE, A.Ok) & Both(t, z, ".", FALSE, A.EmptyName));
+  before := Tar.Finish(t);
+  ASSERT(Both(t, z, "x/", FALSE, A.EmptyName) & Both(t, z, "x/.", FALSE, A.EmptyName) & Both(t, z, "", TRUE, A.EmptyName));
+  ASSERT(Both(t, z, "../x", FALSE, A.ParentPath) & Both(t, z, "/x", TRUE, A.AbsolutePath) & Both(t, z, "a:b", FALSE, A.AbsolutePath));
+  ASSERT(Both(t, z, "x\\y", FALSE, A.NotPortable) & Both(t, z, "x\\", FALSE, A.EmptyName) & Both(t, z, "nul", FALSE, A.NotPortable));
+  after := Tar.Finish(t); ASSERT(before = after)
+END TestClashes;
+
+(* A call that fails reserves nothing: the repaired entry can be added, and only then its name is taken. TooLarge is not here: it takes
+   content of 4 GiB for ZIP and 8 GiB for TAR, or 65,535 entries in a ZIP, and then no other entry fits either. *)
+PROCEDURE TestRefused;
+VAR t: Tar.Writer; z: Zip.Writer; e, good: A.Entry; i, wanted: INTEGER;
+BEGIN
+  ASSERT(Both(t, z, "x\\y", FALSE, A.NotPortable) & Both(t, z, "x\\y", FALSE, A.NotPortable));
+  ASSERT(Both(t, z, "x/y", FALSE, A.Ok) & Both(t, z, "x/y", FALSE, A.Duplicate) & Both(t, z, "X\\Y", FALSE, A.Duplicate));
+  ASSERT(Both(t, z, "d?/e", TRUE, A.NotPortable) & Both(t, z, "d?", FALSE, A.NotPortable));
+  ASSERT(Both(t, z, "f\\", TRUE, A.NotPortable) & Both(t, z, "f", FALSE, A.Ok) & Both(t, z, "f/", TRUE, A.Conflict));
+  FOR i := 0 TO 4 DO
+    good.name := "g" + Text.FromInt(i); good.kind := A.File; e := good; wanted := A.InvalidRange;
+    IF i = 0 THEN e.kind := A.SymLink; wanted := A.Unsupported
+    ELSIF i = 1 THEN e.modified := -1
+    ELSIF i = 2 THEN e.modified := 9223372036854775807
+    ELSIF i = 3 THEN e.kind := A.Folder; e.content := Text.Encode("x")
+    ELSE e.name := "../" + good.name; wanted := A.ParentPath END;
+    ASSERT((Tar.AddEntry(t, e) = wanted) & (Zip.AddEntry(z, e) = wanted));
+    ASSERT((Tar.AddEntry(t, good) = A.Ok) & (Zip.AddEntry(z, good) = A.Ok));
+    ASSERT((Tar.AddEntry(t, good) = A.Duplicate) & (Zip.AddEntry(z, good) = A.Duplicate))
+  END
+END TestRefused;
+
+(* Enough names to fill many levels of the index, in an order that is not sorted. *)
+PROCEDURE TestMany;
+CONST Count = 700;
+VAR t: Tar.Writer; i: INTEGER; none: BYTES;
+BEGIN
+  FOR i := 0 TO Count - 1 DO ASSERT(Tar.Add(t, "f" + Text.FromInt(i * 367 MOD Count) + "/x", none) = A.Ok) END;
+  FOR i := 0 TO Count - 1 DO
+    ASSERT(Tar.Add(t, "F" + Text.FromInt(i) + "/X", none) = A.Duplicate);
+    ASSERT(Tar.Add(t, "f" + Text.FromInt(i), none) = A.Conflict);
+    ASSERT(Tar.Add(t, "f" + Text.FromInt(i) + "/x/y", none) = A.Conflict)
+  END
+END TestMany;
+
+(* Names are turned into text in blocks of 512 bytes. A character of two to four bytes can lie over the end of one. *)
+PROCEDURE TestLongAccents;
+VAR name: STRING; w, fresh: Tar.Writer; r: Tar.Reader; e: A.Entry; none: BYTES; i, k: INTEGER;
+BEGIN
+  FOR k := 0 TO 2 DO
+    FOR i := 0 TO 3 DO
+      name := Many("a", 200) + ("/" + Many("a", 200)) + ("/" + Many("b", 100 + i));
+      IF k = 0 THEN name := name + Many("\u{e9}", 20) ELSIF k = 1 THEN name := name + Many("\u{4e16}", 20) ELSE name := name + Many("\u{1f600}", 20) END;
+      w := fresh; ASSERT((Tar.Add(w, name, none) = A.Ok) & (Tar.Open(r, Tar.Finish(w)) = A.Ok));
+      ASSERT((Tar.Next(r, e) = A.Ok) & (e.name = name)) (* accents over a block *)
+    END
+  END
+END TestLongAccents;
+
+(* The time in milliseconds since the start. *)
+PROCEDURE Passed(clock: Time.Clock; start: Time.Instant): INTEGER;
+VAR d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, d))
+RETURN Time.InMilliseconds(d)
+END Passed;
+
+(* Many entries with long names that differ only at the end. The time to write and to read them has to grow with their bytes, not with a
+   square: 240 seconds are far more than all of it needs, also on a busy computer. *)
+PROCEDURE TestGrowth;
+CONST Most = 240000;
+VAR clock: Time.Clock; start: Time.Instant; t: Tar.Writer; z: Zip.Writer; tr: Tar.Reader; zr: Zip.Reader; e: A.Entry;
+  none, tar, zip: BYTES; folder: STRING; i, k, count: INTEGER; newTar: Tar.Writer; newZip: Zip.Writer;
+BEGIN
+  Time.System(clock); Time.Now(clock, start); folder := Many(Many("d", 99) + "/", 9);
+  FOR k := 0 TO 2 DO
+    count := 400 * LSL(1, k); t := newTar; z := newZip;
+    FOR i := 1 TO count DO
+      ASSERT((Tar.Add(t, folder + Text.FromInt(i), none) = A.Ok) & (Passed(clock, start) < Most));
+      ASSERT((Zip.Add(z, folder + Text.FromInt(i), none) = A.Ok) & (Passed(clock, start) < Most))
+    END;
+    tar := Tar.Finish(t); zip := Zip.Finish(z);
+    ASSERT((Tar.Open(tr, tar) = A.Ok) & (Zip.Open(zr, zip) = A.Ok));
+    FOR i := 1 TO count DO
+      ASSERT((Tar.Next(tr, e) = A.Ok) & (e.name = folder + Text.FromInt(i)));
+      ASSERT((Zip.Next(zr, e) = A.Ok) & (e.name = folder + Text.FromInt(i)) & (Passed(clock, start) < Most))
+    END;
+    ASSERT((Tar.Next(tr, e) = A.Done) & (Zip.Next(zr, e) = A.Done))
+  END
+END TestGrowth;
+
+(* A status, a problem and a kind are three things, and no number is two of them. *)
+PROCEDURE TestNumbers;
+BEGIN
+  ASSERT((A.Ok = 0) & (A.Done < 100) & (A.Unsafe < 100) & (A.InvalidRange < 100) & (A.Several < 100));
+  ASSERT((A.File > 100) & (A.Folder > 100) & (A.SymLink > 100) & (A.HardLink > 100) & (A.Special > 100) & (A.Special < 200));
+  ASSERT((A.EmptyName > 200) & (A.NotPortable > 200) & (A.OutsideTarget > 200))
+END TestNumbers;
+
+PROCEDURE TestDescribe;
+VAR i, k, known: INTEGER; unknown: STRING;
+BEGIN
+  known := 0; unknown := A.Describe(-1);
+  FOR i := 0 TO 260 DO
+    IF A.Describe(i) # unknown THEN
+      INC(known); FOR k := 0 TO i - 1 DO ASSERT(A.Describe(i) # A.Describe(k)) END
+    END
+  END;
+  ASSERT(known = 22)
+END TestDescribe;
+
+(* The set of paths against a plain list: what is in it, and the order. *)
+PROCEDURE TestPaths;
+CONST Most = 300;
+VAR set, before: Paths.Set; r: Random.State; list: ARRAY Most OF STRING; path, last: STRING; i, k, n, count: INTEGER; known: BOOLEAN;
+BEGIN
+  Random.Seed(r, 9); path := "old"; count := 0;
+  ASSERT(~Paths.Has(set, "") & ~Paths.Next(set, "", path)); ASSERT(path = "old"); Paths.Add(set, ""); ASSERT(~Paths.Next(set, "", path));
+  FOR i := 1 TO Most DO
+    ASSERT(Random.Below(r, 200, n)); path := "d/" + Text.FromInt(n); IF n MOD 3 = 0 THEN path := path + "/\u{e9}\u{10ffff}" END;
+    known := FALSE; FOR k := 0 TO count - 1 DO known := known OR (list[k] = path) END;
+    ASSERT(Paths.Has(set, path) = known); before := set; Paths.Add(set, path); ASSERT(Paths.Has(set, path)); ASSERT(Paths.Has(before, path) = known);
+    IF ~known THEN list[count] := path; INC(count) END
+  END;
+  n := 0; last := "";
+  WHILE Paths.Next(set, last, path) DO ASSERT(last < path); last := path; INC(n) END; ASSERT(n = count);
+  ASSERT(~Paths.Has(set, "d") & ~Paths.Has(set, "d/")); ASSERT(Paths.Next(set, "d/", path)); ASSERT(Paths.Next(set, "", last)); ASSERT(last = path)
+END TestPaths;
+
+PROCEDURE main(): INTEGER;
+BEGIN TestNames; TestLengths; TestClashes; TestRefused; TestMany; TestLongAccents; TestGrowth; TestNumbers; TestDescribe; TestPaths
+RETURN 0 END main;
+END Main.

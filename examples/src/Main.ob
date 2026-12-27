@@ -1,0 +1,46 @@
+MODULE Main;
+(* Pack two files into a .tar.gz, then read it back as if a stranger had sent it. *)
+IMPORT Archive, Tar := Archive.Tar, Compress, Gzip := Compress.Gzip, Text, IO, Out := IO.Console;
+
+CONST Limit = 10000000;   (* the most bytes we accept, however small the file is *)
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Out.PrintLine(line) = IO.Ok)
+END Say;
+
+PROCEDURE Pack(VAR file: BYTES): BOOLEAN;
+VAR w: Tar.Writer; status: INTEGER;
+BEGIN
+  status := Tar.Add(w, "notes/today.txt", Text.Encode("low tide at six"));
+  IF status = Archive.Ok THEN status := Tar.Add(w, "notes/later.txt", Text.Encode("buy rope")) END;
+  IF status = Archive.Ok THEN file := Gzip.Compress(Tar.Finish(w)) ELSE Say(Archive.Describe(status)) END
+RETURN status = Archive.Ok
+END Pack;
+
+PROCEDURE List(tar: BYTES): BOOLEAN;
+VAR r: Tar.Reader; entry: Archive.Entry; status: INTEGER;
+BEGIN
+  status := Tar.Open(r, tar);
+  IF status = Archive.Ok THEN status := Tar.Next(r, entry) END;
+  WHILE status = Archive.Ok DO
+    IF entry.kind = Archive.File THEN
+      Say(entry.name + ", " + Text.FromInt(LEN(entry.content)) + " bytes")
+    END;
+    status := Tar.Next(r, entry)
+  END;
+  (* A name like ../escape is Unsafe, so the loop stops before using it. Only Done means that all is well. *)
+  IF status # Archive.Done THEN Say(Archive.Describe(status)) END
+RETURN status = Archive.Done
+END List;
+
+PROCEDURE main(): INTEGER;
+VAR file, tar: BYTES; ok: BOOLEAN; status: INTEGER;
+BEGIN
+  ok := Pack(file);
+  IF ok THEN
+    status := Gzip.Decompress(file, Limit, tar);
+    IF status = Compress.Ok THEN ok := List(tar) ELSE ok := FALSE; Say(Compress.Describe(status)) END
+  END
+RETURN ORD(~ok)
+END main;
+END Main.

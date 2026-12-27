@@ -1,0 +1,16 @@
+[package]
+name = "@oberon/archive"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Read and write TAR and ZIP archives held in memory, with limits and a check of every entry name."
+keywords = ["oberon", "oberon-07z", "archive", "tar", "zip"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/compress" = "^1.0.0"
+"@oberon/hash" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

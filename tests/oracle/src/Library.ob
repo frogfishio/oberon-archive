@@ -1,0 +1,33 @@
+MODULE Library;
+(* What the library reads and writes, as lists of Second. *)
+IMPORT S := Second, A := Archive, Tar := Archive.Tar, Zip := Archive.Zip, Text;
+
+(* All entries, the problem of each, and the status at the end. *)
+PROCEDURE Read*(tar: BOOLEAN; data: BYTES; VAR list: S.List; VAR problem: ARRAY OF INTEGER): INTEGER;
+VAR t: Tar.Reader; z: Zip.Reader; e: A.Entry; status: INTEGER;
+
+  PROCEDURE Next;
+  BEGIN IF tar THEN status := Tar.Next(t, e) ELSE status := Zip.Next(z, e) END
+  END Next;
+
+BEGIN
+  list.n := 0; IF tar THEN status := Tar.Open(t, data) ELSE status := Zip.Open(z, data) END; IF status = A.Ok THEN Next END;
+  WHILE (status = A.Ok) OR (status = A.Unsafe) DO
+    ASSERT((status = A.Unsafe) = (e.problem # A.Ok)); problem[list.n] := e.problem;
+    list.at[list.n].kind := e.kind - A.File + S.File; list.at[list.n].modified := e.modified; list.at[list.n].executable := e.executable; list.at[list.n].name := e.rawName;
+    list.at[list.n].target := Text.Encode(e.target); list.at[list.n].content := e.content; INC(list.n); Next
+  END
+RETURN status
+END Read;
+
+PROCEDURE Write*(tar: BOOLEAN; list: S.List): BYTES;
+VAR t: Tar.Writer; z: Zip.Writer; e: A.Entry; i, at: INTEGER; data: BYTES;
+BEGIN
+  FOR i := 0 TO list.n - 1 DO
+    e.kind := list.at[i].kind - S.File + A.File; e.modified := list.at[i].modified; e.executable := list.at[i].executable; e.content := list.at[i].content;
+    ASSERT(Text.Decode(list.at[i].name, e.name, at) = 0); IF tar THEN ASSERT(Tar.AddEntry(t, e) = A.Ok) ELSE ASSERT(Zip.AddEntry(z, e) = A.Ok) END
+  END;
+  IF tar THEN data := Tar.Finish(t) ELSE data := Zip.Finish(z) END
+RETURN data
+END Write;
+END Library.

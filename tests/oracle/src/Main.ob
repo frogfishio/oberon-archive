@@ -1,0 +1,32 @@
+MODULE Main;
+(* The library beside a second reader and writer, and beside the archivers of the system:
+     oracle                        all of `recorded`, then `seeded` with its usual numbers
+     oracle recorded               read the archives in Stored that other programs wrote: Recorded.ob
+     oracle seeded [SEED [ROUNDS]] compare the library with Second and Maker on seeded archives: Differential.ob
+     oracle write FOLDER           write seeded archives with the library, for archivers.sh: Exchange.ob
+     oracle read FOLDER            read what the archivers of the system made of them
+     oracle trees FOLDER           write the seeded folders that GNU tar and zip pack for Stored, for record.sh: Recording.ob
+     oracle store FOLDER           check these archives and print Stored.ob *)
+IMPORT Recorded, Differential, Exchange, Recording, Process, Text;
+
+PROCEDURE main(): INTEGER;
+VAR what, name: STRING; seed, rounds, at: INTEGER;
+BEGIN
+  seed := 1; rounds := 300; what := ""; name := "";
+  IF Process.ArgumentCount() > 0 THEN ASSERT(Process.Argument(0, what) = Process.Ok) END;
+  IF Process.ArgumentCount() > 1 THEN ASSERT(Process.Argument(1, name) = Process.Ok) END;
+  IF what = "write" THEN Exchange.WriteAll(name)
+  ELSIF what = "read" THEN Exchange.ReadAll(name)
+  ELSIF what = "trees" THEN Recording.Trees(name)
+  ELSIF what = "store" THEN Recording.Store(name)
+  ELSE
+    ASSERT((what = "") OR (what = "recorded") OR (what = "seeded"));
+    IF what # "seeded" THEN Recorded.All END;
+    IF what # "recorded" THEN
+      IF name # "" THEN ASSERT(Text.ParseInt(name, seed, at) = 0) END;
+      IF Process.ArgumentCount() > 2 THEN ASSERT((Process.Argument(2, name) = Process.Ok) & (Text.ParseInt(name, rounds, at) = 0)) END;
+      Differential.Compare(seed, rounds)
+    END
+  END
+RETURN 0 END main;
+END Main.

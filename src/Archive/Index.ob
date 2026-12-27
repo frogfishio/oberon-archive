@@ -1,0 +1,128 @@
+(** Internal: a growing sorted set of names. Programs use Archive.Tar and Archive.Zip. *)
+MODULE Archive.Index;
+(* Internal. A growing sorted set of byte keys that is a plain value, so that a reader or writer
+   holding one needs no Close.
+
+   Level k is empty or a sorted run of 2^k keys. A new key is a run of one, and equal runs are
+   merged like carries in a binary counter. Adding n keys copies each about log n times. *)
+IMPORT D := Archive.Data;
+
+CONST Levels = 40; Wide = 8; Buffered = 4096;   (* LIMITS.md#levels-of-the-index *)
+
+TYPE
+  Run = RECORD
+    count: INTEGER;
+    keys: BYTES;       (* one after the other *)
+    ends: BYTES        (* where each key ends in keys, 8 bytes each, low byte first *)
+  END;
+  Set* = RECORD runs: ARRAY Levels OF Run END;
+
+  Output = RECORD
+    done: BYTES; buffer: ARRAY Buffered OF BYTE; used: INTEGER
+  END;
+
+PROCEDURE Flush(VAR out: Output);
+BEGIN D.Append(out.done, D.Freeze(out.buffer, out.used)); out.used := 0
+END Flush;
+
+PROCEDURE Put(VAR out: Output; value: INTEGER);
+BEGIN
+  IF out.used = Buffered THEN Flush(out) END;
+  out.buffer[out.used] := value; INC(out.used)
+END Put;
+
+PROCEDURE PutEnd(VAR out: Output; value: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO Wide DO Put(out, value MOD 256); value := value DIV 256 END
+END PutEnd;
+
+(* Where key i starts. Key i ends where key i + 1 starts. *)
+PROCEDURE Start(run: Run; i: INTEGER): INTEGER;
+VAR k, value: INTEGER;
+BEGIN
+  value := 0;
+  IF i > 0 THEN
+    FOR k := Wide - 1 TO 0 BY -1 DO value := value * 256 + run.ends[(i - 1) * Wide + k] END
+  END
+RETURN value
+END Start;
+
+(* Whether key i of the run comes before the key at other[from .. stop). *)
+PROCEDURE Before(run: Run; i: INTEGER; other: BYTES; from, stop: INTEGER): BOOLEAN;
+VAR at, end: INTEGER;
+BEGIN
+  at := Start(run, i); end := Start(run, i + 1);
+  WHILE (at < end) & (from < stop) & (run.keys[at] = other[from]) DO INC(at); INC(from) END
+RETURN (from < stop) & ((at = end) OR (run.keys[at] < other[from]))
+END Before;
+
+PROCEDURE Merge(a, b: Run; VAR result: Run);
+VAR keys, ends: Output; i, j, at, stop, size: INTEGER; left: BOOLEAN;
+BEGIN
+  i := 0; j := 0; size := 0;
+  WHILE (i < a.count) OR (j < b.count) DO
+    IF i = a.count THEN left := FALSE
+    ELSIF j = b.count THEN left := TRUE
+    ELSE left := Before(a, i, b.keys, Start(b, j), Start(b, j + 1))
+    END;
+    IF left THEN
+      at := Start(a, i); INC(i); stop := Start(a, i); INC(size, stop - at);
+      WHILE at < stop DO Put(keys, a.keys[at]); INC(at) END
+    ELSE
+      at := Start(b, j); INC(j); stop := Start(b, j); INC(size, stop - at);
+      WHILE at < stop DO Put(keys, b.keys[at]); INC(at) END
+    END;
+    PutEnd(ends, size)
+  END;
+  Flush(keys); Flush(ends);
+  result.count := a.count + b.count; result.keys := keys.done; result.ends := ends.done
+END Merge;
+
+(** Add a key that is not in the set and not empty. *)
+PROCEDURE Insert*(VAR set: Set; key: BYTES);
+VAR carry, next, empty: Run; end: Output; k: INTEGER;
+BEGIN
+  PutEnd(end, LEN(key)); Flush(end);
+  carry.count := 1; carry.keys := key; carry.ends := end.done; k := 0;
+  WHILE set.runs[k].count > 0 DO
+    Merge(set.runs[k], carry, next); carry := next; set.runs[k] := empty; INC(k)
+  END;
+  set.runs[k] := carry
+END Insert;
+
+(* The number of keys in the run that come before key. *)
+PROCEDURE Rank(run: Run; key: BYTES): INTEGER;
+VAR low, high, middle: INTEGER;
+BEGIN
+  low := 0; high := run.count;
+  WHILE low < high DO
+    middle := (low + high) DIV 2;
+    IF Before(run, middle, key, 0, LEN(key)) THEN low := middle + 1 ELSE high := middle END
+  END
+RETURN low
+END Rank;
+
+PROCEDURE KeyAt(run: Run; i: INTEGER): BYTES;
+RETURN D.Slice(run.keys, Start(run, i), Start(run, i + 1) - Start(run, i))
+END KeyAt;
+
+(** The greatest key that comes before `key`, and the least that does not. Empty when there is none. *)
+PROCEDURE Neighbours*(set: Set; key: BYTES; VAR below, atOrAbove: BYTES);
+VAR k, i: INTEGER; candidate, none: BYTES;
+BEGIN
+  below := none; atOrAbove := none;
+  FOR k := 0 TO Levels - 1 DO
+    IF set.runs[k].count > 0 THEN
+      i := Rank(set.runs[k], key);
+      IF i > 0 THEN
+        candidate := KeyAt(set.runs[k], i - 1);
+        IF candidate > below THEN below := candidate END
+      END;
+      IF i < set.runs[k].count THEN
+        candidate := KeyAt(set.runs[k], i);
+        IF (LEN(atOrAbove) = 0) OR (candidate < atOrAbove) THEN atOrAbove := candidate END
+      END
+    END
+  END
+END Neighbours;
+END Archive.Index.

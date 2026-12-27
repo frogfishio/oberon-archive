@@ -1,0 +1,71 @@
+MODULE Cases;
+(* The archives in Stored, which other programs made and record.sh recorded, and what must be read in them.
+     0 to 23    TAR by GNU tar 1.35 on Linux, of seeded folders, in turn in its formats gnu, pax, ustar and v7
+     24 to 47   ZIP by zip 3.0 of macOS, of seeded folders, in turn as usual, with ZIP64, with sizes after the data, without extra
+                fields, not compressed, and compressed most
+     48 to 59   one small folder by bsdtar, zip and ditto of macOS, to files and to pipes
+   What must be read in 0 to 47 comes from the seed of the folder, and not from an archive. GoldenTar and GoldenZip are what Maker writes
+   for the entries of Recorded.Golden, laid out by POSIX and by APPNOTE.
+   Bytes are in hexadecimal, and z9. stands for nine zero bytes. An entry is its kind, the mark of an
+   executable, its time, name, target and content. *)
+IMPORT S := Second, T := Stored, M := Bytes.Managed, Text;
+
+CONST Count* = 60;
+
+VAR buffer: ARRAY 100000 OF BYTE;
+
+PROCEDURE Digit(c: CHAR): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c <= "9" THEN n := ORD(c) - 48 ELSE n := ORD(c) - 87 END
+RETURN n
+END Digit;
+
+PROCEDURE Raw*(s: STRING): BYTES;
+VAR i, used, run: INTEGER; data: BYTES;
+BEGIN
+  i := 0; used := 0;
+  WHILE i < LEN(s) DO
+    IF s[i] = "z" THEN
+      run := 0; INC(i);
+      WHILE s[i] # "." DO run := run * 10 + Digit(s[i]); INC(i) END;
+      WHILE run > 0 DO buffer[used] := 0; INC(used); DEC(run) END; INC(i)
+    ELSE buffer[used] := Digit(s[i]) * 16 + Digit(s[i + 1]); INC(used); INC(i, 2)
+    END
+  END;
+  ASSERT(M.Freeze(buffer, used, data) = M.Ok)
+RETURN data
+END Raw;
+
+(* Take the text up to the next stop from wanted[at ..]. *)
+PROCEDURE Word(wanted: STRING; VAR at: INTEGER; stop: STRING): STRING;
+VAR end: INTEGER; word: STRING;
+BEGIN
+  end := Text.FindFrom(wanted, stop, at); ASSERT(Text.Substr(wanted, at, end - at, word)); at := end + 1
+RETURN word
+END Word;
+
+PROCEDURE Wanted(text: STRING; VAR list: S.List);
+VAR at, where: INTEGER; e: S.Entry; word: STRING;
+BEGIN
+  at := 0; list.n := 0;
+  WHILE at < LEN(text) DO
+    word := Word(text, at, " "); e.kind := Digit(word[0]); e.executable := word[1] = "1";
+    ASSERT(Text.ParseInt(Word(text, at, " "), e.modified, where) = 0);
+    e.name := Raw(Word(text, at, " ")); e.target := Raw(Word(text, at, " ")); e.content := Raw(Word(text, at, ";"));
+    list.at[list.n] := e; INC(list.n)
+  END
+END Wanted;
+
+PROCEDURE Case*(i: INTEGER; VAR tar: BOOLEAN; VAR data: BYTES; VAR wanted: S.List);
+VAR d, w: STRING;
+BEGIN T.Case(i, tar, d, w); data := Raw(d); Wanted(w, wanted)
+END Case;
+
+PROCEDURE GoldenTar*(): BYTES;
+BEGIN RETURN Raw(T.Tar())
+END GoldenTar;
+
+PROCEDURE GoldenZip*(): BYTES;
+BEGIN RETURN Raw(T.Zip())
+END GoldenZip;
+END Cases.

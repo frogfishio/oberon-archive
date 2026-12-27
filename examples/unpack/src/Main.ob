@@ -1,0 +1,161 @@
+MODULE Main;
+(* Unpack the files of a ZIP archive into a new folder, and never let one replace another.
+     unpack ARCHIVE FOLDER   make FOLDER, which must not be there yet, and unpack into it
+     unpack                  show it with two small archives, in the folders first and second *)
+IMPORT Archive, Zip := Archive.Zip, Paths := Archive.Paths, Text, Bytes, Managed := Bytes.Managed, Math,
+  IO, Files := IO.Files, Folders := IO.Directories, Out := IO.Console, Process;
+
+(* What this run made is in a set of paths. The system may take two spellings for one name, such as "a" and "A", or both ways to write an
+   accent. It knows best, so nothing is compared here: each file and folder is made so that it must not be there yet. *)
+
+(* Whether the system takes `name` for the folder that is alone in `probe`. *)
+PROCEDURE Same(probe, name: STRING): BOOLEAN;
+VAR why: INTEGER; same: BOOLEAN;
+BEGIN
+  same := Folders.Create(probe + "/" + name, why) # IO.Ok;
+  IF same THEN same := why = Folders.Exists ELSE ASSERT(Folders.Remove(probe + "/" + name, why) = IO.Ok) END
+RETURN same
+END Same;
+
+(* The path in the folder `parent` that the system takes for `parent`/`name`: it says so in an empty folder that is there only for this.
+   That folder lies in the new one, under a name that is still free, so nothing of anyone else is touched. *)
+PROCEDURE Twin(made: Paths.Set; folder, parent, name: STRING): STRING;
+VAR probe, twin, path, other: STRING; tries, why: INTEGER;
+BEGIN
+  twin := ""; tries := 0;
+  REPEAT INC(tries); probe := folder + "/probe-" + Text.FromInt(tries)
+  UNTIL (Folders.Create(probe, why) = IO.Ok) OR (why # Folders.Exists);
+  IF Folders.Create(probe + "/" + name, why) = IO.Ok THEN
+    path := parent + "/";
+    WHILE (twin = "") & Paths.Next(made, path, path) & Text.StartsWith(path, parent + "/") DO
+      ASSERT(Text.Substr(path, LEN(parent) + 1, LEN(path) - LEN(parent) - 1, other));
+      IF ~Text.Contains(other, "/") & Same(probe, other) THEN twin := path END
+    END;
+    ASSERT(Folders.Remove(probe + "/" + name, why) = IO.Ok); ASSERT(Folders.Remove(probe, why) = IO.Ok)
+  END
+RETURN twin
+END Twin;
+
+(* The system has the name already, although this run did not write it like this. *)
+PROCEDURE Refusal(VAR made: Paths.Set; folder, path, parent, name: STRING): STRING;
+VAR twin, text: STRING;
+BEGIN
+  twin := Twin(made, folder, parent, name);
+  IF twin = "" THEN text := path + " is there already" ELSE text := path + " and " + twin + " are one name on this system" END
+RETURN text
+END Refusal;
+
+(* Create fails if the name is taken, also by a link, so no file is ever replaced. If the content cannot be written, no half of it stays. *)
+PROCEDURE Save(path: STRING; content: BYTES; VAR why: INTEGER): BOOLEAN;
+VAR f: Files.File; rest, part: Bytes.Range; block: ARRAY 16384 OF BYTE; sent, ignored: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := Files.Create(f, path) = IO.Ok; why := Files.Reason(f);
+  IF ok THEN
+    rest.start := 0; rest.count := LEN(content);
+    WHILE ok & (rest.count > 0) DO
+      ASSERT(Bytes.Take(rest, Math.Min(rest.count, LEN(block)), part) = Bytes.Ready); ASSERT(Managed.CopyFrom(content, part, block, 0));
+      part.start := 0; ok := Files.WriteAllRange(f, block, part, sent) = IO.Ok
+    END;
+    why := Files.Reason(f); ok := (Files.Close(f) = IO.Ok) & ok;
+    IF ~ok THEN ASSERT(Files.Remove(path, ignored) = IO.Ok) END
+  END
+RETURN ok
+END Save;
+
+(* Make each folder on the way to the entry, then the entry itself. The result says what went wrong, or is empty. The name was judged
+   by Next: it has no "..", no leading slash and no backslash. *)
+PROCEDURE Put(VAR made: Paths.Set; folder: STRING; entry: Archive.Entry): STRING;
+VAR parent, path, name, problem: STRING; i, start, why: INTEGER; last: BOOLEAN;
+BEGIN
+  parent := ""; problem := ""; i := 0;
+  WHILE (problem = "") & (i < LEN(entry.name)) DO
+    start := i; WHILE (i < LEN(entry.name)) & (entry.name[i] # "/") DO INC(i) END;
+    ASSERT(Text.Substr(entry.name, start, i - start, name)); last := i = LEN(entry.name); INC(i);
+    IF (name # "") & (name # ".") THEN
+      path := parent + "/" + name;
+      IF last & (entry.kind = Archive.File) THEN
+        IF Save(folder + path, entry.content, why) THEN Paths.Add(made, path)
+        ELSIF why = Files.Exists THEN problem := Refusal(made, folder, path, parent, name)
+        ELSE problem := path + " cannot be written"
+        END
+      ELSIF ~Paths.Has(made, path) THEN
+        IF Folders.Create(folder + path, why) = IO.Ok THEN Paths.Add(made, path)
+        ELSIF why = Folders.Exists THEN problem := Refusal(made, folder, path, parent, name)
+        ELSE problem := path + " cannot be made"
+        END
+      END;
+      parent := path
+    END
+  END
+RETURN problem
+END Put;
+
+(* The name of an entry that may not be safe: a control character in it could change what the terminal shows. *)
+PROCEDURE Shown(entry: Archive.Entry): STRING;
+VAR text: STRING; i, c: INTEGER;
+BEGIN
+  text := ""; IF entry.name = "" THEN text := "a name that is not text" END;
+  FOR i := 0 TO LEN(entry.name) - 1 DO
+    c := ORD(entry.name[i]); IF (c < 32) OR (c >= 127) & (c < 160) THEN text := text + "?" ELSE text := text + STR(entry.name[i]) END
+  END
+RETURN text
+END Shown;
+
+(* Unpack into `folder`, which must be new, so that no file or link of someone else is in it. Stop at the first problem. A link is
+   left out, and `left` names it: this program makes none. *)
+PROCEDURE Unpack(archive: BYTES; folder: STRING; VAR left: STRING): STRING;
+VAR r: Zip.Reader; entry: Archive.Entry; made: Paths.Set; problem: STRING; status, why: INTEGER;
+BEGIN
+  problem := ""; left := "";
+  IF Folders.Create(folder, why) # IO.Ok THEN problem := folder + " cannot be made" END;
+  status := Zip.Open(r, archive); IF status = Archive.Ok THEN status := Zip.Next(r, entry) END;
+  WHILE (problem = "") & (status = Archive.Ok) DO
+    IF (entry.kind = Archive.File) OR (entry.kind = Archive.Folder) THEN problem := Put(made, folder, entry)
+    ELSE left := left + (Shown(entry) + " is a link and was left out\n")
+    END;
+    IF problem = "" THEN status := Zip.Next(r, entry) END
+  END;
+  IF problem # "" THEN (* said already *)
+  ELSIF status = Archive.Unsafe THEN problem := Shown(entry) + ": " + Archive.Describe(entry.problem)
+  ELSIF status # Archive.Done THEN problem := Archive.Describe(status)
+  END;
+RETURN problem
+END Unpack;
+
+PROCEDURE Has(path, wanted: STRING): BOOLEAN;
+VAR text: STRING; report: Files.Report;
+RETURN (Files.ReadText(path, 1000, text, report) = IO.Ok) & (text = wanted)
+END Has;
+
+PROCEDURE Show;
+VAR w: Zip.Writer; problem, left: STRING;
+BEGIN
+  ASSERT(Zip.Add(w, "docs/tide.txt", Text.Encode("low tide at six")) = Archive.Ok);
+  ASSERT(Zip.Add(w, "docs/\u{e9}.txt", Text.Encode("small")) = Archive.Ok);
+  ASSERT(Unpack(Zip.Finish(w), "first", left) = ""); ASSERT(Has("first/docs/tide.txt", "low tide at six"));
+  ASSERT(Zip.Add(w, "docs/\u{c9}.txt", Text.Encode("large")) = Archive.Ok);
+  problem := Unpack(Zip.Finish(w), "second", left);
+  IF problem = "" THEN ASSERT(Has("second/docs/\u{c9}.txt", "large"))        (* Linux: two names *)
+  ELSE ASSERT(problem = "/docs/\u{c9}.txt and /docs/\u{e9}.txt are one name on this system")
+  END;
+  ASSERT(Has("second/docs/\u{e9}.txt", "small"));                            (* never replaced *)
+  IF problem = "" THEN problem := "two files" END;
+  ASSERT(Out.PrintLine(problem) = IO.Ok)
+END Show;
+
+PROCEDURE main(): INTEGER;
+VAR file, folder, problem, left: STRING; archive: BYTES; report: Files.Report; code: INTEGER;
+BEGIN
+  code := 0;
+  IF Process.ArgumentCount() < 2 THEN Show
+  ELSE
+    ASSERT(Process.Argument(0, file) = Process.Ok); ASSERT(Process.Argument(1, folder) = Process.Ok);
+    IF Files.ReadAll(file, 268435456, archive, report) # IO.Ok THEN problem := file + " cannot be read"; left := ""
+    ELSE problem := Unpack(archive, folder, left)
+    END;
+    ASSERT(Out.Print(left) = IO.Ok);
+    IF problem = "" THEN problem := "done" ELSE problem := "stopped: " + problem; code := 1 END;
+    ASSERT(Out.PrintLine(problem) = IO.Ok)
+  END
+RETURN code END main;
+END Main.

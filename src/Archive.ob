@@ -1,0 +1,240 @@
+(*! Do you want to look into a .tar, .tar.gz or .zip file, or make one? Read and write with Archive.Tar and Archive.Zip. For .tar.gz
+    unpack with Compress.Gzip first. Nothing here writes files to disk: the README explains why, and how to save one safely. *)
+(** What TAR and ZIP archives share: statuses, entries, limits, and the check of entry names. The archives themselves are read and
+    written by Archive.Tar and Archive.Zip.
+
+    Names in an archive come from a stranger. A name like ../../etc/x would leave the folder that you extract to. The readers check
+    every name and return Unsafe for such an entry. *)
+MODULE Archive;
+IMPORT Text;
+
+CONST
+  (** Done as asked. From Next: the entry is complete and its name is safe. *)
+  Ok* = 0;
+  (** From Next: there are no more entries, and the archive ended properly. *)
+  Done* = 1;
+  (** From Next and Find: the entry was read, but its name is not safe to extract, or the target of a link is not valid text or leads
+      out of the folder. `entry.problem` says why. The next call goes on. *)
+  Unsafe* = 2;
+
+  (* Failures. *)
+  (** A negative limit, a time that the format cannot hold, or content in a folder. *)
+  InvalidRange* = 10;
+  (** The reader was never opened. *)
+  InvalidState* = 11;
+  (** The archive is over one of your limits, or too large for the format when writing. *)
+  TooLarge* = 12;
+  (** The archive ends too early. *)
+  Truncated* = 13;
+  (** The archive is damaged, contradicts itself, or has another format. *)
+  Corrupt* = 14;
+  (** The archive uses something that this library does not read, such as encryption or several volumes. When writing: a kind of entry
+      other than File and Folder. *)
+  Unsupported* = 15;
+  (** Other data follows the end of the archive. *)
+  TrailingData* = 16;
+  (** From Find: no entry has this name. *)
+  Missing* = 17;
+
+  (** From Find: several entries have exactly this name. *)
+  Several* = 18;
+
+  (* Problems are over 200 and kinds over 100, so that neither is taken for a status or for the other. *)
+
+  (* Problems with a name. CheckName returns them, entry.problem holds them, and adding an
+     entry with such a name fails with them. *)
+  (** The name is empty, or a file has a name that can only be a folder, like a/ *)
+  EmptyName* = 201;
+  (** The name starts at the root or a drive, like /etc/x or C:\x *)
+  AbsolutePath* = 202;
+  (** The name leads out of the folder that you extract to, like ../x *)
+  ParentPath* = 203;
+  (** The name contains a control character. *)
+  BadCharacter* = 204;
+  (** The name or the target of a link is not valid text. `rawName` has the bytes of the name. *)
+  BadEncoding* = 205;
+  (** The name is longer than MaxName, or a part of it longer than MaxComponent. *)
+  NameTooLong* = 206;
+  (** An entry before has the same name. The case of ASCII letters and ./ in front make no difference. *)
+  Duplicate* = 207;
+  (** The name needs a folder where an entry before is a file or a link, or the other way round. *)
+  Conflict* = 208;
+  (** Allowed on macOS and Linux but not on Windows, like a?b or nul.txt. Only reported if nothing worse is wrong with the name. *)
+  NotPortable* = 209;
+  (** The target of a link is a full path, or leads out of the folder that you extract to, or has a .. behind another name. For a hard
+      link also: it is not the name of an earlier file or link. Only reported if at most NotPortable is wrong with the name. *)
+  OutsideTarget* = 210;
+
+  (* Kinds of entry. *)
+  (** Kind of an entry: a file with content. *)
+  File* = 101;
+  (** Kind of an entry: a folder. *)
+  Folder* = 102;
+  (** Kind of an entry: a symbolic link to `entry.target`, seen from the folder that the link lies in. *)
+  SymLink* = 103;
+  (** Kind of an entry: another name of the file `entry.target`, seen from the folder extracted to. *)
+  HardLink* = 104;
+  (** Kind of an entry: a device or a pipe. *)
+  Special* = 105;
+
+  (** The most bytes in a name. A longer one is NameTooLong. *)
+  MaxName* = 1024;   (* LIMITS.md#length-of-a-name *)
+  (** The most bytes between two slashes of a name. *)
+  MaxComponent* = 255;   (* LIMITS.md#length-of-a-name *)
+
+TYPE
+  (** One entry of an archive. It is a plain value and needs no closing.
+
+      `name`: as the archive has it, never changed; "" if it is not valid text.
+      `kind`: File, Folder, SymLink, HardLink or Special. A new Entry has none: set it before AddEntry.
+      `content`: the bytes of a File; empty for every other kind. LEN(content) is the size.
+      `modified`: seconds since 1 January 1970, 00:00 UTC.
+      `executable`: the owner may run the file.
+      `target`: where a link points. It is never followed. OutsideTarget says if its text leads out of the folder.
+      `problem`: Ok, or why the name or the target of a link is not safe, such as ParentPath.
+      `rawName`: the bytes of the name. *)
+  Entry* = RECORD
+    name*: STRING;           (* as the archive has it; "" when it is not valid text *)
+    kind*: INTEGER;
+    content*: BYTES;         (* of a File; empty for every other kind *)
+    modified*: INTEGER;      (* seconds since 1970-01-01 00:00 UTC *)
+    executable*: BOOLEAN;    (* the owner may run it *)
+    target*: STRING;         (* where a SymLink or HardLink points. Never followed *)
+    problem*: INTEGER;       (* Ok, or why the name is unsafe *)
+    rawName*: BYTES          (* the bytes of the name *)
+  END;
+
+  (** How much a reader may take in before it returns TooLarge. Start from Defaults and pass it to OpenWith.
+
+      `entries`: entries in the archive.
+      `entryBytes`: bytes of content in one entry, unpacked.
+      `totalBytes`: bytes of content in all entries together, unpacked. *)
+  Limits* = RECORD
+    entries*: INTEGER;       (* entries in the archive *)
+    entryBytes*: INTEGER;    (* content of one entry *)
+    totalBytes*: INTEGER     (* content of all entries together *)
+  END;
+
+(** A sentence for every status and every problem of a name, to show to a person. A status of another library, such as Compress, needs the
+    Describe of that library: the same number means something else there. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "ok"
+  | Done: s := "there are no more entries"
+  | Unsafe: s := "the entry has a name or a link that is not safe to extract"
+  | InvalidRange: s := "an argument is outside its allowed range"
+  | InvalidState: s := "the archive has not been opened"
+  | TooLarge: s := "the archive exceeds a limit"
+  | Truncated: s := "the archive ends too early"
+  | Corrupt: s := "the archive is damaged or is not in this format"
+  | Unsupported: s := "the archive uses a feature that is not supported"
+  | TrailingData: s := "extra bytes follow the end of the archive"
+  | Missing: s := "the archive has no entry with this name"
+  | Several: s := "the archive has several entries with this name"
+  | EmptyName: s := "the name is empty or cannot be the name of a file"
+  | AbsolutePath: s := "the name is an absolute path or names a drive"
+  | ParentPath: s := "the name leads to a parent folder"
+  | BadCharacter: s := "the name contains a control character"
+  | BadEncoding: s := "the name is not text in a known encoding"
+  | NameTooLong: s := "the name is too long"
+  | Duplicate: s := "an earlier entry has the same name, perhaps in other letter case"
+  | Conflict: s := "the same name is needed for a folder and for something else"
+  | NotPortable: s := "the name is not allowed on Windows"
+  | OutsideTarget: s := "the link leads out of the folder, or to no earlier entry"
+  ELSE s := "unknown status"
+  END
+RETURN s
+END Describe;
+
+(*! Do strangers send you archives? A small file can unpack to gigabytes. Set the limits near what you expect. *)
+(** Set the limits that Open uses: 65535 entries, 64 MiB of content in one and 256 MiB in all of them. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN
+  limits.entries := 65535; limits.entryBytes := 67108864; limits.totalBytes := 268435456   (* LIMITS.md#defaults *)
+END Defaults;
+
+(* A name that Windows keeps for a device. An extension makes no difference there, and is cut off before. *)
+PROCEDURE Reserved(name: STRING): BOOLEAN;
+VAR stem, tail: STRING; hit: BOOLEAN;
+BEGIN
+  stem := Text.LowerASCII(name);
+  hit := (stem = "con") OR (stem = "prn") OR (stem = "aux") OR (stem = "nul")
+      OR (stem = "conin$") OR (stem = "conout$");
+  IF ~hit & (LEN(stem) = 4) & (Text.StartsWith(stem, "com") OR Text.StartsWith(stem, "lpt")) THEN
+    tail := STR(stem[3]);
+    hit := (tail >= "0") & (tail <= "9") OR (tail = "\u{b9}") OR (tail = "\u{b2}") OR (tail = "\u{b3}")
+  END
+RETURN hit
+END Reserved;
+
+PROCEDURE Letter(c: CHAR): BOOLEAN;
+RETURN (c >= "A") & (c <= "Z") OR (c >= "a") & (c <= "z")
+END Letter;
+
+(* Where the component that starts at i ends. Windows separates with both slashes. *)
+PROCEDURE ComponentEnd(name: STRING; i: INTEGER): INTEGER;
+BEGIN
+  WHILE (i < LEN(name)) & (name[i] # "/") & (name[i] # "\\") DO INC(i) END
+RETURN i
+END ComponentEnd;
+
+(* Whether the component name[start .. stop) is ordinary. "." and "" are: they do not lead anywhere. *)
+PROCEDURE CheckComponent(name: STRING; start, stop: INTEGER): INTEGER;
+VAR i, c, last, size, stem, status: INTEGER; dots, control, odd: BOOLEAN; part: STRING;
+BEGIN
+  dots := TRUE; control := FALSE; odd := FALSE; last := 0; size := 0; stem := -1;
+  FOR i := start TO stop - 1 DO
+    c := ORD(name[i]); last := c;
+    IF (c = 46) & (stem < 0) THEN stem := i - start END;
+    IF c < 128 THEN INC(size) ELSIF c < 2048 THEN INC(size, 2) ELSIF c < 65536 THEN INC(size, 3) ELSE INC(size, 4) END;
+    dots := dots & ((c = 46) OR (c = 32));
+    control := control OR (c < 32) OR (c >= 127) & (c < 160);
+    odd := odd OR (c = 34) OR (c = 42) OR (c = 58) OR (c = 60) OR (c = 62) OR (c = 63) OR (c = 124)
+  END;
+  (* Windows drops blanks and dots at the end, so ".. " is a parent there. *)
+  IF dots & (stop - start > 1) & (name[start] = ".") & (name[start + 1] = ".") THEN status := ParentPath
+  ELSIF control THEN status := BadCharacter
+  ELSIF size > MaxComponent THEN status := NameTooLong
+  ELSIF (stop = start) OR (stop - start = 1) & (last = 46) THEN status := Ok
+  ELSIF odd OR (last = 46) OR (last = 32) THEN status := NotPortable
+  ELSE
+    (* A device has a short name before the first dot, but blanks can stand between them. *)
+    IF stem < 0 THEN stem := stop - start END;
+    WHILE (stem > 0) & (name[start + stem - 1] = " ") DO DEC(stem) END;
+    status := Ok;
+    IF stem <= LEN("conout$") THEN
+      ASSERT(Text.Substr(name, start, stem, part)); IF Reserved(part) THEN status := NotPortable END
+    END
+  END
+RETURN status
+END CheckComponent;
+
+(** Whether a name stays below the folder that it is extracted to, under the rules of POSIX and Windows together: Ok, or a problem
+    such as ParentPath. If several things are wrong, one of them is returned, and NotPortable only when there is nothing worse. A
+    name that ends in a slash, or is ".", can only be a folder.
+
+    This looks at the text only. It cannot know which files, links or folders exist where you extract, and it does not compare names
+    with each other, as the readers do. *)
+PROCEDURE CheckName*(name: STRING): INTEGER;
+VAR i, stop, found, status: INTEGER;
+BEGIN
+  status := Ok;
+  IF LEN(name) = 0 THEN status := EmptyName
+  ELSIF (LEN(name) > MaxName) OR (Text.UTF8Length(name) > MaxName) THEN status := NameTooLong
+  ELSIF (name[0] = "/") OR (name[0] = "\\") THEN status := AbsolutePath
+  ELSIF (LEN(name) > 1) & Letter(name[0]) & (name[1] = ":") THEN status := AbsolutePath
+  ELSE
+    i := 0;
+    WHILE i <= LEN(name) DO
+      stop := ComponentEnd(name, i);
+      found := CheckComponent(name, i, stop);
+      IF (found = Ok) & (stop < LEN(name)) & (name[stop] = "\\") THEN found := NotPortable END;
+      IF (found # Ok) & ((status = Ok) OR (found < status)) THEN status := found END;
+      i := stop + 1
+    END
+  END
+RETURN status
+END CheckName;
+END Archive.

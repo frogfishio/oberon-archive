@@ -1,0 +1,54 @@
+MODULE Differential;
+(* Compare the library with Second and Maker on seeded archives.
+   Each archive that Maker makes must be read as it was made. A damaged one may be refused, but what the
+   library accepts Second must read in the same way. What the library writes Second must read, and the TAR
+   must be the one that Maker writes, byte for byte. *)
+IMPORT A := Archive, S := Second, K := Maker, L := Library, P := Packed, Out := IO.Console, Text;
+
+VAR
+  b: P.Buffer; made, wanted, got: S.List; problem: ARRAY S.Most OF INTEGER;
+  tally: ARRAY 2, 20 OF INTEGER;
+
+PROCEDURE Sound(tar: BOOLEAN);
+VAR i: INTEGER; data: BYTES;
+BEGIN
+  K.Make(tar, b, made); data := K.Freeze(b); ASSERT(S.Read(tar, data, wanted)); ASSERT(S.SameList(wanted, made));
+  ASSERT(L.Read(tar, data, got, problem) = A.Done); ASSERT(S.SameList(got, made)); FOR i := 0 TO got.n - 1 DO ASSERT(problem[i] = ORD(S.Outside(made, i)) * A.OutsideTarget) END
+END Sound;
+
+PROCEDURE Damaged(tar: BOOLEAN);
+VAR i, status: INTEGER; data: BYTES;
+BEGIN
+  K.Damage(tar, b); data := K.Freeze(b); status := L.Read(tar, data, got, problem);
+  ASSERT((status = A.Done) OR (status >= A.TooLarge) & (status <= A.TrailingData)); INC(tally[ORD(tar), status]);
+  IF status = A.Done THEN
+    ASSERT(S.Read(tar, data, wanted)); ASSERT(got.n = wanted.n);
+    FOR i := 0 TO got.n - 1 DO
+      IF problem[i] = A.BadEncoding THEN wanted.at[i].target := got.at[i].target END;       (* a target that is not text is not given *)
+      ASSERT(S.Same(got.at[i], wanted.at[i]))
+    END
+  END
+END Damaged;
+
+PROCEDURE Written;
+VAR i: INTEGER; data: BYTES; raw: S.List;
+BEGIN
+  K.Files(made, 1000); data := L.Write(TRUE, made); K.Exactly(made, b); ASSERT(data = K.Freeze(b));
+  raw := made; FOR i := 0 TO raw.n - 1 DO IF raw.at[i].kind = S.Folder THEN raw.at[i].name := raw.at[i].name + Text.Encode("/"); raw.at[i].executable := TRUE END END;
+  ASSERT(S.ReadTar(data, got)); ASSERT(S.SameList(got, raw));
+  FOR i := 0 TO raw.n - 1 DO IF raw.at[i].modified < 315532800 THEN raw.at[i].modified := 315532800 END; DEC(raw.at[i].modified, raw.at[i].modified MOD 2) END;
+  ASSERT(S.ReadZip(L.Write(FALSE, made), got)); ASSERT(S.SameList(got, raw))
+END Written;
+
+PROCEDURE Compare*(seed, rounds: INTEGER);
+VAR i, k: INTEGER; line: STRING;
+BEGIN
+  K.Seed(seed); FOR i := 1 TO rounds DO Sound(TRUE); Damaged(TRUE); Sound(FALSE); Damaged(FALSE); Written END;
+  line := "seed " + Text.FromInt(seed) + ", damaged";
+  FOR i := 0 TO 1 DO
+    IF i = 0 THEN line := line + " ZIP" ELSE line := line + "; TAR" END;
+    FOR k := 0 TO 19 DO IF tally[i, k] > 0 THEN line := line + ", status " + Text.FromInt(k) + ": " + Text.FromInt(tally[i, k]) END END
+  END;
+  ASSERT(Out.PrintLine(line) = 0)
+END Compare;
+END Differential.

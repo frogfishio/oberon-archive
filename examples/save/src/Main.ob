@@ -1,0 +1,25 @@
+MODULE Main;
+(* Take one file out of a ZIP archive and save it in a folder of our own. *)
+IMPORT Archive, Zip := Archive.Zip, Text, IO, Files := IO.Files, Folders := IO.Directories;
+
+(* Save the entry `name` of the archive as folder/saved. The folder is new, so no link and no file
+   of someone else can be in it, and the file name is ours, not the archive's. *)
+PROCEDURE Save(archive: BYTES; name, folder, saved: STRING): BOOLEAN;
+VAR entry: Archive.Entry; report: Files.Report; why: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (Zip.Find(archive, name, entry) = Archive.Ok) & (entry.kind = Archive.File);
+  ok := ok & (Folders.Create(folder, why) = IO.Ok);
+  ok := ok & (Files.Replace(folder + "/" + saved, entry.content, report) = IO.Ok)
+RETURN ok
+END Save;
+
+PROCEDURE main(): INTEGER;
+VAR w: Zip.Writer; text: STRING; report: Files.Report;
+BEGIN
+  ASSERT(Zip.Add(w, "docs/tide.txt", Text.Encode("low tide at six")) = Archive.Ok);
+  ASSERT(Save(Zip.Finish(w), "docs/tide.txt", "new-folder", "tide.txt"));
+  ASSERT(Files.ReadText("new-folder/tide.txt", 1000, text, report) = IO.Ok);
+  ASSERT(text = "low tide at six");
+  ASSERT(~Save(Zip.Finish(w), "docs/other.txt", "another", "tide.txt"))
+RETURN 0 END main;
+END Main.

@@ -1,0 +1,624 @@
+(** ZIP archives as whole values: read from BYTES, and written to BYTES. The statuses, Entry and Limits are in Archive.
+
+    Content is checked against its size and CRC-32. It reads stored and DEFLATE entries, also with ZIP64, and writes them without
+    ZIP64. Encryption, several volumes and other methods are Unsupported. ZIP times have no zone and steps of two seconds. They are
+    taken as UTC, unless the entry also has a time in UTC, as many programs write. *)
+MODULE Archive.Zip;
+IMPORT A := Archive, D := Archive.Data, Index := Archive.Index, Names := Archive.Names,
+       Deflate := Compress.Deflate, Compress, Text;
+
+CONST
+  Closed = 0; Reading = 1; Ended = 2;
+  LocalSize = 30; ItemSize = 46; EndSize = 22; LocatorSize = 20; WideEndSize = 56; MaxComment = 65535;   (* LIMITS.md#fixed-by-the-formats *)
+  Stored = 0; Deflated = 8;
+  Wide = 0FFFFFFFFH; Wide16 = 0FFFFH;     (* "see the ZIP64 field" *)   (* LIMITS.md#what-a-zip-can-hold *)
+  MaxInteger = 9223372036854775807;   (* LIMITS.md#largest-integer *)
+  MaxEntries = 65535;   (* LIMITS.md#what-a-zip-can-hold *)
+  Newest = 63;                 (* version 6.3 of the format, the newest that names our methods *)
+  FirstTime = 315532800; LastTime = 4354819199;     (* 1980-01-01 to 2107-12-31 23:59:59 *)   (* LIMITS.md#what-a-zip-can-hold *)
+
+TYPE
+  (** Reads one archive from its first entry to its last. Open it first. It is a plain value and needs no closing. *)
+  Reader* = RECORD
+    data: BYTES; limits: A.Limits;
+    state, status, errorAt: INTEGER;
+    pos, stop: INTEGER;        (* the unread part of the directory *)
+    total: INTEGER;
+    seen: Index.Set
+  END;
+
+  (** Collects entries for a new archive. A new Writer is an empty archive and needs neither opening nor closing.
+
+      `modified`: the time that Add and AddFolder give to entries, in seconds since 1970. It is 0 until you set it, so that the same
+      input gives the same bytes. ZIP writes a time before 1980 as 1980-01-01. *)
+  Writer* = RECORD
+    modified*: INTEGER;
+    body, directory: BYTES; count: INTEGER; seen: Index.Set
+  END;
+
+  (* One record of the central directory, and where its data is. *)
+  Item = RECORD
+    at, next: INTEGER;                          (* the record *)
+    host, flags, method, crc, packed, size, mode, local, modified: INTEGER;
+    nameAt, nameSize: INTEGER;
+    content, stop: INTEGER                      (* the data; the end of all that belongs to it *)
+  END;
+
+  (* What the extra fields of a header say. *)
+  Extra = RECORD
+    timed, wide: BOOLEAN; modified: INTEGER;
+    at, stop: INTEGER                           (* the content of the ZIP64 field, if wide *)
+  END;
+
+(* ---- Time ---- *)
+
+PROCEDURE Leap(year: INTEGER): INTEGER;
+RETURN ORD((year MOD 4 = 0) & (year MOD 100 # 0) OR (year MOD 400 = 0))
+END Leap;
+
+PROCEDURE MonthDays(year, month: INTEGER): INTEGER;
+VAR days: INTEGER;
+BEGIN
+  IF month = 2 THEN days := 28 + Leap(year)
+  ELSIF (month = 4) OR (month = 6) OR (month = 9) OR (month = 11) THEN days := 30
+  ELSE days := 31
+  END
+RETURN days
+END MonthDays;
+
+(* DOS date and time as seconds since 1970. ZIP names no time zone: UTC is assumed. 0 when the
+   fields hold no valid time. *)
+PROCEDURE FromDos(date, time: INTEGER): INTEGER;
+VAR year, month, day, hour, minute, second, y, m, days: INTEGER;
+BEGIN
+  year := 1980 + date DIV 512; month := date DIV 32 MOD 16; day := date MOD 32;
+  hour := time DIV 2048; minute := time DIV 32 MOD 64; second := time MOD 32 * 2; days := 0;
+  IF (month >= 1) & (month <= 12) & (day >= 1) & (hour < 24) & (minute < 60) & (second < 60) THEN   (* LIMITS.md#fixed-by-the-formats *)
+    IF day <= MonthDays(year, month) THEN
+      FOR y := 1970 TO year - 1 DO INC(days, 365 + Leap(y)) END;
+      FOR m := 1 TO month - 1 DO INC(days, MonthDays(year, m)) END;
+      days := ((days + day - 1) * 24 + hour) * 3600 + minute * 60 + second
+    END
+  END
+RETURN days
+END FromDos;
+
+PROCEDURE ToDos(seconds: INTEGER; VAR date, time: INTEGER);
+VAR days, year, month: INTEGER;
+BEGIN
+  IF seconds < FirstTime THEN seconds := FirstTime END;
+  days := seconds DIV 86400; seconds := seconds MOD 86400; year := 1970; month := 1;
+  WHILE days >= 365 + Leap(year) DO DEC(days, 365 + Leap(year)); INC(year) END;
+  WHILE days >= MonthDays(year, month) DO DEC(days, MonthDays(year, month)); INC(month) END;
+  date := (year - 1980) * 512 + month * 32 + days + 1;
+  time := seconds DIV 3600 * 2048 + seconds MOD 3600 DIV 60 * 32 + seconds MOD 60 DIV 2
+END ToDos;
+
+(* ---- Headers ---- *)
+
+(* Eight bytes. What an INTEGER cannot hold becomes the largest one, which fits no archive. *)
+PROCEDURE U64(data: BYTES; at: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  IF data[at + 7] >= 128 THEN value := MaxInteger
+  ELSE value := D.U32(data, at) + 100000000H * D.U32(data, at + 4)
+  END
+RETURN value
+END U64;
+
+(* Walk the extra fields. FALSE if they do not fit or hold two ZIP64 fields. *)
+PROCEDURE ReadExtra(data: BYTES; at, stop: INTEGER; VAR x: Extra): BOOLEAN;
+VAR id, size: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; x.timed := FALSE; x.wide := FALSE; x.at := stop; x.stop := stop;
+  WHILE ok & (stop - at >= 4) DO                  (* some tools pad with up to three bytes *)   (* LIMITS.md#fixed-by-the-formats *)
+    id := D.U16(data, at); size := D.U16(data, at + 2); INC(at, 4);
+    IF size > stop - at THEN ok := FALSE
+    ELSE
+      IF id = 1 THEN
+        ok := ~x.wide; x.wide := TRUE; x.at := at; x.stop := at + size
+      ELSIF (id = 5455H) & (size >= 5) THEN       (* a time in UTC *)   (* LIMITS.md#fixed-by-the-formats *)
+        IF ODD(data[at]) THEN
+          x.timed := TRUE; x.modified := D.U32(data, at + 1);
+          IF x.modified >= 80000000H THEN DEC(x.modified, 100000000H) END   (* LIMITS.md#fixed-by-the-formats *)
+        END
+      END;
+      INC(at, size)
+    END
+  END
+RETURN ok
+END ReadExtra;
+
+(* Replace each number that is all ones by the next one of the ZIP64 field. The field may also
+   hold every number from the size on, needed or not, if they say the same. *)
+PROCEDURE Widen(data: BYTES; x: Extra; VAR size, packed, local, disk: INTEGER): BOOLEAN;
+VAR v: ARRAY 4 OF INTEGER; k, at: INTEGER; ok: BOOLEAN;   (* LIMITS.md#fixed-by-the-formats *)
+
+  PROCEDURE Take(VAR value: INTEGER);
+  BEGIN
+    IF k < 3 THEN
+      ok := x.stop - at >= 8; IF ok THEN value := U64(data, at); INC(at, 8) END   (* LIMITS.md#fixed-by-the-formats *)
+    ELSE
+      ok := x.stop - at >= 4; IF ok THEN value := D.U32(data, at); INC(at, 4) END   (* LIMITS.md#fixed-by-the-formats *)
+    END
+  END Take;
+
+  PROCEDURE Check;
+  VAR value: INTEGER;
+  BEGIN Take(value); ok := ok & (value = v[k]); INC(k)
+  END Check;
+
+BEGIN
+  v[0] := size; v[1] := packed; v[2] := local; v[3] := disk; ok := TRUE; at := x.at; k := 0;
+  WHILE ok & (k < 4) DO   (* LIMITS.md#fixed-by-the-formats *)
+    IF (k < 3) & (v[k] = Wide) OR (k = 3) & (v[k] = Wide16) THEN Take(v[k]) END; INC(k)   (* LIMITS.md#fixed-by-the-formats *)
+  END;
+  IF ok & (at < x.stop) THEN
+    at := x.at; k := 0; WHILE ok & (k < 4) & (at < x.stop) DO Check END;   (* LIMITS.md#fixed-by-the-formats *)
+    ok := ok & (at = x.stop)
+  END;
+  IF ok THEN size := v[0]; packed := v[1]; local := v[2]; disk := v[3] END
+RETURN ok
+END Widen;
+
+(* Flags that both headers must agree on: 0 and 13 encryption, 3 sizes after the data, 5 patch,
+   6 strong encryption, 11 UTF-8 name. *)
+PROCEDURE Telling(flags: INTEGER): SET;
+RETURN BITS(flags) * {0, 3, 5, 6, 11, 13}
+END Telling;
+
+(* The directory record at `at`. *)
+PROCEDURE ReadItem(data: BYTES; at, stop: INTEGER; VAR item: Item): INTEGER;
+VAR status, extra, comment, disk: INTEGER; x: Extra;
+BEGIN
+  status := A.Corrupt; item.at := at;
+  IF (stop - at >= ItemSize) & D.Match(data, at, "PK\u{1}\u{2}"::bytes) THEN
+    item.host := data[at + 5]; item.flags := D.U16(data, at + 8); item.method := D.U16(data, at + 10);
+    item.modified := FromDos(D.U16(data, at + 14), D.U16(data, at + 12));
+    item.crc := D.U32(data, at + 16); item.packed := D.U32(data, at + 20); item.size := D.U32(data, at + 24);
+    item.nameSize := D.U16(data, at + 28); extra := D.U16(data, at + 30); comment := D.U16(data, at + 32);
+    item.mode := D.U16(data, at + 40);             (* the Unix half of the attributes *)
+    item.local := D.U32(data, at + 42); item.nameAt := at + ItemSize;
+    item.next := item.nameAt + item.nameSize + extra + comment;
+    IF item.next <= stop THEN
+      disk := D.U16(data, at + 34); extra := item.nameAt + item.nameSize + extra;
+      IF ReadExtra(data, item.nameAt + item.nameSize, extra, x)
+        & Widen(data, x, item.size, item.packed, item.local, disk) THEN
+        IF x.timed THEN item.modified := x.modified END;
+        IF (Telling(item.flags) * {0, 5, 6, 13} # {}) OR (item.method # Stored) & (item.method # Deflated)
+          OR (data[at + 6] > Newest) OR (disk # 0) THEN status := A.Unsupported
+        ELSIF (item.method = Deflated) OR (item.packed = item.size) THEN status := A.Ok
+        END
+      END
+    END
+  END
+RETURN status
+END ReadItem;
+
+(* A number in the local header. With flag 3 it may be left 0, for the descriptor to give. *)
+PROCEDURE Agrees(local, wanted: INTEGER; later: BOOLEAN): BOOLEAN;
+RETURN (local = wanted) OR later & (local = 0)
+END Agrees;
+
+(* The size of the descriptor at `at`, whose signature is optional. Its sizes take eight bytes
+   when the local header has a ZIP64 field. bsdtar writes eight without one, so then either will
+   do. 0 if there is no valid one. *)
+PROCEDURE Descriptor(data: BYTES; at, stop: INTEGER; item: Item; wide: BOOLEAN): INTEGER;
+VAR size, first: INTEGER;
+
+  PROCEDURE Fits(at: INTEGER): INTEGER;
+  VAR size: INTEGER;
+  BEGIN
+    size := 0;
+    IF stop - at >= 20 THEN   (* LIMITS.md#fixed-by-the-formats *)
+      IF (D.U32(data, at) = item.crc) & (U64(data, at + 4) = item.packed) & (U64(data, at + 12) = item.size) THEN size := 20 END
+    END;
+    IF (size = 0) & ~wide & (stop - at >= 12) THEN   (* LIMITS.md#fixed-by-the-formats *)
+      IF (D.U32(data, at) = item.crc) & (D.U32(data, at + 4) = item.packed) & (D.U32(data, at + 8) = item.size) THEN size := 12 END
+    END
+  RETURN size
+  END Fits;
+
+BEGIN
+  size := 0;
+  IF D.Match(data, at, "PK\u{7}\u{8}"::bytes) THEN first := Fits(at + 4); IF first > 0 THEN size := first + 4 END END;
+  IF size = 0 THEN size := Fits(at) END
+RETURN size
+END Descriptor;
+
+(* Compare the local header with the directory record and find the data. stop is where the
+   directory begins. `at` becomes the offset of the header or descriptor at fault. *)
+PROCEDURE ReadLocal(data: BYTES; stop: INTEGER; VAR item: Item; VAR at: INTEGER): INTEGER;
+VAR status, extra, i, size, packed, none, disk: INTEGER; later, same: BOOLEAN; x: Extra;
+BEGIN
+  status := A.Corrupt; at := item.local; same := FALSE;
+  IF (stop - at >= LocalSize) & D.Match(data, at, "PK\u{3}\u{4}"::bytes) THEN
+    extra := at + LocalSize + D.U16(data, at + 26); item.content := extra + D.U16(data, at + 28);
+    packed := D.U32(data, at + 18); size := D.U32(data, at + 22); none := 0; disk := 0;
+    IF item.content <= stop THEN
+      same := ReadExtra(data, extra, item.content, x) & Widen(data, x, size, packed, none, disk)
+    END;
+    IF same THEN
+      later := 3 IN BITS(item.flags);
+      same := (Telling(D.U16(data, at + 6)) = Telling(item.flags)) & (D.U16(data, at + 8) = item.method)
+        & Agrees(D.U32(data, at + 14), item.crc, later) & Agrees(packed, item.packed, later)
+        & Agrees(size, item.size, later) & (D.U16(data, at + 26) = item.nameSize);
+      i := 0;
+      WHILE same & (i < item.nameSize) DO
+        same := data[at + LocalSize + i] = data[item.nameAt + i]; INC(i)
+      END
+    END;
+    IF same & (item.packed <= stop - item.content) THEN
+      item.stop := item.content + item.packed; status := A.Ok;
+      IF later THEN
+        size := Descriptor(data, item.stop, stop, item, x.wide);
+        IF size = 0 THEN status := A.Corrupt; at := item.stop ELSE INC(item.stop, size) END
+      END
+    END
+  END
+RETURN status
+END ReadLocal;
+
+(* ---- Reading ---- *)
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER);
+BEGIN r.state := Ended; r.status := status; r.errorAt := at
+END Fail;
+
+(* Find the end record: the one whose comment reaches to the end of the data, or to zero bytes
+   that fill the rest, which bsdtar writes to a pipe. Two such records are refused, because
+   programs would disagree which directory counts. *)
+PROCEDURE FindEnd(VAR r: Reader): INTEGER;
+VAR i, first, size, solid, found, spare, rest, stop: INTEGER;
+BEGIN
+  size := LEN(r.data); found := -1; spare := -1; rest := 0;
+  solid := size; WHILE (solid > 0) & (r.data[solid - 1] = 0) DO DEC(solid) END;
+  i := size - EndSize; first := solid - EndSize - MaxComment; IF first < 0 THEN first := 0 END;
+  WHILE (i >= first) & (r.state = Reading) DO
+    IF (r.data[i] = 80) & D.Match(r.data, i, "PK\u{5}\u{6}"::bytes) THEN
+      stop := i + EndSize + D.U16(r.data, i + 20);
+      IF (stop <= size) & (stop >= solid) THEN
+        IF found >= 0 THEN Fail(r, A.Corrupt, i) END;
+        found := i
+      ELSIF spare < 0 THEN spare := i; rest := size - stop
+      END
+    END;
+    DEC(i)
+  END;
+  IF found < 0 THEN
+    IF spare >= 0 THEN
+      IF rest > 0 THEN Fail(r, A.TrailingData, size - rest) ELSE Fail(r, A.Truncated, size) END
+    ELSIF (size < 4) OR D.Match(r.data, 0, "PK\u{3}\u{4}"::bytes) THEN Fail(r, A.Truncated, size)   (* LIMITS.md#fixed-by-the-formats *)
+    ELSE Fail(r, A.Corrupt, 0)
+    END
+  END
+RETURN found
+END FindEnd;
+
+PROCEDURE Big(value, width: INTEGER): BYTES;
+VAR a: ARRAY 8 OF BYTE; i: INTEGER;   (* LIMITS.md#fixed-by-the-formats *)
+BEGIN
+  FOR i := width - 1 TO 0 BY -1 DO a[i] := value MOD 256; value := value DIV 256 END
+RETURN D.Freeze(a, width)
+END Big;
+
+PROCEDURE FromBig(key: BYTES; at: INTEGER): INTEGER;
+VAR i, value: INTEGER;
+BEGIN value := 0; FOR i := at TO at + 7 DO value := value * 256 + key[i] END
+RETURN value
+END FromBig;
+
+(* Add the bytes start to stop to those in use. FALSE if some are in use already. *)
+PROCEDURE Claim(VAR used: Index.Set; start, stop: INTEGER): BOOLEAN;
+VAR key, below, above: BYTES; free: BOOLEAN;
+BEGIN
+  key := Big(start, 8) + Big(stop, 8); free := TRUE;
+  Index.Neighbours(used, key, below, above);
+  IF LEN(below) > 0 THEN free := FromBig(below, 8) <= start END;   (* LIMITS.md#fixed-by-the-formats *)
+  IF free & (LEN(above) > 0) THEN free := FromBig(above, 0) >= stop END;
+  IF free THEN Index.Insert(used, key) END
+RETURN free
+END Claim;
+
+(* Check every header before anything is unpacked. *)
+PROCEDURE CheckDirectory(VAR r: Reader; end, start, count: INTEGER);
+VAR item: Item; used: Index.Set; pos, i, status, at: INTEGER;
+BEGIN
+  pos := start; i := 0;
+  WHILE (i < count) & (r.state = Reading) DO
+    status := ReadItem(r.data, pos, end, item);
+    IF status # A.Ok THEN Fail(r, status, pos)
+    ELSE
+      status := ReadLocal(r.data, start, item, at);
+      IF status # A.Ok THEN Fail(r, status, at)
+      ELSIF ~Claim(used, item.local, item.stop) THEN Fail(r, A.Corrupt, item.local)
+      END;
+      pos := item.next; INC(i)
+    END
+  END;
+  IF (r.state = Reading) & (pos # end) THEN Fail(r, A.Corrupt, pos) END
+END CheckDirectory;
+
+(* A number of the end record, which ZIP64 may replace: it must say the same or be all ones. *)
+PROCEDURE Repeats(short, value, ones: INTEGER): BOOLEAN;
+RETURN (short = value) OR (short = ones)
+END Repeats;
+
+(* Read the end record at `end`, and the ZIP64 one before it if a locator says there is one. `stop`
+   becomes the place of the first of them, where the directory must end. *)
+PROCEDURE ReadEnd(VAR r: Reader; end: INTEGER; VAR start, stop, count: INTEGER);
+VAR locator, at, size, here: INTEGER;
+BEGIN
+  here := D.U16(r.data, end + 8); count := D.U16(r.data, end + 10);
+  size := D.U32(r.data, end + 12); start := D.U32(r.data, end + 16);
+  stop := end; locator := end - LocatorSize;
+  IF D.Match(r.data, locator, "PK\u{6}\u{7}"::bytes) THEN
+    at := U64(r.data, locator + 8);
+    IF (D.U32(r.data, locator + 4) # 0) OR (D.U32(r.data, locator + 16) > 1) THEN Fail(r, A.Unsupported, locator)
+    ELSIF (at > locator - WideEndSize) OR ~D.Match(r.data, at, "PK\u{6}\u{6}"::bytes) THEN Fail(r, A.Corrupt, locator)
+    ELSIF U64(r.data, at + 4) # locator - at - 12 THEN Fail(r, A.Corrupt, at)
+    ELSIF (at < locator - WideEndSize) OR (D.U32(r.data, at + 16) # 0) OR (D.U32(r.data, at + 20) # 0) THEN
+      Fail(r, A.Unsupported, at)                  (* data for encryption; several volumes *)
+    ELSIF ~Repeats(D.U16(r.data, end + 4), 0, Wide16) OR ~Repeats(D.U16(r.data, end + 6), 0, Wide16)
+      OR ~Repeats(here, U64(r.data, at + 24), Wide16) OR ~Repeats(count, U64(r.data, at + 32), Wide16)
+      OR ~Repeats(size, U64(r.data, at + 40), Wide) OR ~Repeats(start, U64(r.data, at + 48), Wide) THEN
+      Fail(r, A.Corrupt, end)
+    ELSE
+      here := U64(r.data, at + 24); count := U64(r.data, at + 32);
+      size := U64(r.data, at + 40); start := U64(r.data, at + 48); stop := at
+    END
+  ELSIF D.U32(r.data, end + 4) # 0 THEN Fail(r, A.Unsupported, end)
+  END;
+  IF r.state = Reading THEN
+    IF here # count THEN Fail(r, A.Unsupported, stop)
+    ELSIF (size > stop) OR (start # stop - size) THEN Fail(r, A.Corrupt, stop)
+    ELSIF count > r.limits.entries THEN Fail(r, A.TooLarge, stop)
+    END
+  END
+END ReadEnd;
+
+(** The same as Open with limits of your own. Archive.InvalidRange if one of them is negative. *)
+PROCEDURE OpenWith*(VAR r: Reader; data: BYTES; limits: A.Limits): INTEGER;
+VAR fresh: Reader; end, start, stop, count: INTEGER;
+BEGIN
+  fresh.data := data; fresh.limits := limits; fresh.state := Reading; fresh.errorAt := -1;
+  IF (limits.entries < 0) OR (limits.entryBytes < 0) OR (limits.totalBytes < 0) THEN
+    Fail(fresh, A.InvalidRange, -1)
+  ELSE end := FindEnd(fresh)
+  END;
+  IF fresh.state = Reading THEN ReadEnd(fresh, end, start, stop, count) END;
+  IF fresh.state = Reading THEN
+    CheckDirectory(fresh, stop, start, count);
+    fresh.pos := start; fresh.stop := stop
+  END;
+  r := fresh
+RETURN r.status
+END OpenWith;
+
+(** Start reading an archive, with the limits of Archive.Defaults. All headers are checked here: that they agree with the directory,
+    that no two entries share bytes, and that nothing Unsupported is used. The content is checked by Next. After a failure Next
+    returns the same status, and ErrorAt gives the place. *)
+PROCEDURE Open*(VAR r: Reader; data: BYTES): INTEGER;
+VAR limits: A.Limits;
+BEGIN A.Defaults(limits)
+RETURN OpenWith(r, data, limits)
+END Open;
+
+(* The entry's bytes, unpacked and verified. The declared size can only refuse an entry or stop
+   the work: what comes out is counted. *)
+PROCEDURE Unpack(VAR r: Reader; item: Item; VAR content: BYTES): INTEGER;
+VAR allowed, status: INTEGER; packed, data: BYTES;
+BEGIN
+  allowed := r.limits.totalBytes - r.total;
+  IF allowed > r.limits.entryBytes THEN allowed := r.limits.entryBytes END;
+  status := A.Ok;
+  IF item.size > allowed THEN status := A.TooLarge
+  ELSE
+    packed := D.Slice(r.data, item.content, item.packed);
+    IF item.method = Stored THEN data := packed
+    ELSIF Deflate.Decompress(packed, item.size, data) # Compress.Ok THEN status := A.Corrupt
+    END
+  END;
+  IF status = A.Ok THEN
+    IF (LEN(data) # item.size) OR (D.Checksum(data) # item.crc) THEN status := A.Corrupt
+    ELSE content := data; INC(r.total, LEN(data))
+    END
+  END
+RETURN status
+END Unpack;
+
+(* The Unix file type decides when there is one, whatever system the archive says it is from. A
+   pipe is a File: zip marks data that it read from one like that, and stores no other pipes. *)
+PROCEDURE KindOf(item: Item; rawName: BYTES): INTEGER;
+VAR kind, type: INTEGER;
+BEGIN
+  type := item.mode DIV 4096;
+  IF type = 10 THEN kind := A.SymLink
+  ELSIF type = 4 THEN kind := A.Folder
+  ELSIF (type # 0) & (type # 1) & (type # 8) THEN kind := A.Special
+  ELSIF LEN(rawName) = 0 THEN kind := A.File
+  ELSIF rawName[LEN(rawName) - 1] = 47 THEN kind := A.Folder
+  ELSE kind := A.File
+  END
+RETURN kind
+END KindOf;
+
+PROCEDURE ASCII(name: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(name)) & (name[i] < 128) DO INC(i) END
+RETURN i = LEN(name)
+END ASCII;
+
+(* Without the UTF-8 flag the standard says code page 437, but tools on Unix and macOS write
+   UTF-8. Anything else outside ASCII is not guessed. *)
+PROCEDURE DecodeName(item: Item; rawName: BYTES; VAR name: STRING): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (11 IN BITS(item.flags)) OR (item.host = 3) OR (item.host = 19) OR ASCII(rawName);
+  IF ok THEN ok := D.Decode(rawName, name) END
+RETURN ok
+END DecodeName;
+
+PROCEDURE ReadEntry(VAR r: Reader; item: Item; VAR entry: A.Entry): INTEGER;
+VAR fresh: A.Entry; content, key: BYTES; status: INTEGER;
+BEGIN
+  status := Unpack(r, item, content);
+  IF status = A.Ok THEN
+    fresh.rawName := D.Slice(r.data, item.nameAt, item.nameSize);
+    fresh.kind := KindOf(item, fresh.rawName); fresh.modified := item.modified;
+    fresh.executable := ODD(item.mode DIV 64);
+    IF ~DecodeName(item, fresh.rawName, fresh.name) THEN fresh.problem := A.BadEncoding
+    ELSE fresh.problem := Names.Judge(r.seen, fresh.name, fresh.kind = A.Folder, key); Names.Remember(r.seen, key)
+    END;
+    IF fresh.kind = A.File THEN fresh.content := content
+    ELSIF fresh.kind = A.SymLink THEN
+      Names.JudgeTarget(fresh, content)
+    ELSIF LEN(content) > 0 THEN status := A.Corrupt      (* nothing else can have content *)
+    END
+  END;
+  IF status # A.Ok THEN Fail(r, status, item.local)
+  ELSE entry := fresh; IF fresh.problem # A.Ok THEN status := A.Unsafe END
+  END
+RETURN status
+END ReadEntry;
+
+(** Read the next entry.
+
+    Ok: `entry` is complete, checked and its name is safe. Unsafe: `entry` is complete, and `entry.problem` says why. The next
+    call goes on. Done: there are no more entries. Any other status is a failure: `entry` is unchanged, and every
+    later call returns the same.
+
+    A damaged archive can fail after good entries. If you need all or nothing, wait for Done before you act. *)
+PROCEDURE Next*(VAR r: Reader; VAR entry: A.Entry): INTEGER;
+VAR item: Item; status, at: INTEGER;
+BEGIN
+  status := r.status;
+  IF r.state = Closed THEN status := A.InvalidState
+  ELSIF r.state = Reading THEN
+    IF r.pos = r.stop THEN Fail(r, A.Done, -1); status := A.Done
+    ELSE
+      ASSERT(ReadItem(r.data, r.pos, r.stop, item) = A.Ok);        (* Open has checked them *)
+      ASSERT(ReadLocal(r.data, r.stop, item, at) = A.Ok);
+      status := ReadEntry(r, item, entry); r.pos := item.next
+    END
+  END
+RETURN status
+END Next;
+
+(** The offset in the archive of what stopped Open or Next, or -1 if nothing did or if it has no place, such as InvalidRange. *)
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  at := -1; IF r.state = Ended THEN at := r.errorAt END
+RETURN at
+END ErrorAt;
+
+(** Read the one entry whose name is exactly `name`, with the limits of Archive.Defaults. All headers are checked first, as by Open, so an
+    archive with one entry that is Unsupported, such as an encrypted one, is refused as a whole. The content of other entries is not
+    unpacked, and damage in it is not noticed.
+
+    Archive.Missing: there is none. Archive.Several: more than one has exactly this name. Archive.Unsafe: the name is not safe to
+    extract, and `entry` is set; whether other entries clash with it is not looked at. After Ok `entry` is set too, and after everything
+    else it is what it was. *)
+PROCEDURE Find*(data: BYTES; name: STRING; VAR entry: A.Entry): INTEGER;
+VAR r: Reader; item, match: Item; raw: BYTES; other: STRING; status, matches, at: INTEGER;
+BEGIN
+  matches := 0; status := Open(r, data);
+  IF status = A.Ok THEN
+    WHILE r.pos < r.stop DO
+      ASSERT(ReadItem(data, r.pos, r.stop, item) = A.Ok);
+      raw := D.Slice(data, item.nameAt, item.nameSize);
+      IF DecodeName(item, raw, other) & (other = name) THEN match := item; INC(matches) END;
+      r.pos := item.next
+    END;
+    IF matches = 0 THEN status := A.Missing
+    ELSIF matches > 1 THEN status := A.Several
+    ELSE
+      ASSERT(ReadLocal(data, r.stop, match, at) = A.Ok);
+      status := ReadEntry(r, match, entry)
+    END
+  END
+RETURN status
+END Find;
+
+(* ---- Writing ---- *)
+
+PROCEDURE Little(value, width: INTEGER): BYTES;
+VAR a: ARRAY 4 OF BYTE; i: INTEGER;   (* LIMITS.md#fixed-by-the-formats *)
+BEGIN
+  FOR i := 0 TO width - 1 DO a[i] := value MOD 256; value := value DIV 256 END
+RETURN D.Freeze(a, width)
+END Little;
+
+(** Add an entry with its own `modified` and `executable`. Its `kind` has to be File or Folder; all others are Unsupported. The
+    name has to be safe and new; otherwise the result is its problem, such as Archive.Duplicate.
+
+    InvalidRange: a folder has content, or the time is before 1970, so negative, or after 2107. ZIP cannot hold a time from 1970 to
+    1979: that is allowed, and written as 1 January 1980.
+    Archive.TooLarge: the archive would need ZIP64. `problem`, `rawName` and `target` are ignored.
+
+    If the result is not Ok, nothing is added and no name is used up, so a repaired entry can follow. *)
+PROCEDURE AddEntry*(VAR w: Writer; entry: A.Entry): INTEGER;
+VAR status, mode, method, version, flags, date, time: INTEGER; name, packed, common, key: BYTES; text: STRING;
+BEGIN
+  text := entry.name; mode := 33188;                                         (* 100644 octal *)
+  IF entry.kind = A.Folder THEN
+    mode := 16877;                                                           (* 040755 octal *)
+    IF ~Text.EndsWith(text, "/") & (text # "") THEN text := text + "/" END
+  ELSIF entry.executable THEN mode := 33261                                  (* 100755 octal *)
+  END;
+  status := A.Ok;
+  IF (entry.kind # A.File) & (entry.kind # A.Folder) THEN status := A.Unsupported
+  ELSIF (entry.kind = A.Folder) & (LEN(entry.content) > 0) THEN status := A.InvalidRange
+  ELSIF (entry.modified < 0) OR (entry.modified > LastTime) THEN status := A.InvalidRange
+  ELSIF (w.count = MaxEntries) OR (LEN(entry.content) >= Wide) THEN status := A.TooLarge
+  ELSE
+    packed := Deflate.Compress(entry.content); method := Deflated; version := 20;
+    IF LEN(packed) >= LEN(entry.content) THEN packed := entry.content; method := Stored; version := 10 END;
+    IF entry.kind = A.Folder THEN version := 20 END;
+    name := D.Encoded(text);
+    IF LEN(w.body) + LEN(w.directory) + LEN(packed) + 2 * LEN(name) + LocalSize + ItemSize >= Wide THEN
+      status := A.TooLarge
+    ELSE status := Names.Judge(w.seen, text, entry.kind = A.Folder, key)
+    END
+  END;
+  IF status = A.Ok THEN
+    Names.Remember(w.seen, key);
+    flags := 0; IF ~ASCII(name) THEN flags := 2048 END;
+    ToDos(entry.modified, date, time);
+    common := Little(version, 2) + Little(flags, 2) + Little(method, 2) + Little(time, 2) + Little(date, 2)   (* LIMITS.md#fixed-by-the-formats *)
+      + Little(D.Checksum(entry.content), 4) + Little(LEN(packed), 4) + Little(LEN(entry.content), 4)   (* LIMITS.md#fixed-by-the-formats *)
+      + Little(LEN(name), 2) + Little(0, 2);   (* LIMITS.md#fixed-by-the-formats *)
+    D.Append(w.directory, Little(02014B50H, 4) + Little(3 * 256 + 20, 2) + common     (* 3: Unix *)   (* LIMITS.md#fixed-by-the-formats *)
+      + Little(0, 4) + Little(0, 2) + Little(ORD(entry.kind = A.Folder) * 16 + mode * 65536, 4)   (* LIMITS.md#fixed-by-the-formats *)
+      + Little(LEN(w.body), 4) + name);   (* LIMITS.md#fixed-by-the-formats *)
+    D.Append(w.body, Little(04034B50H, 4) + common + name);   (* LIMITS.md#fixed-by-the-formats *)
+    D.Append(w.body, packed);
+    INC(w.count)
+  END
+RETURN status
+END AddEntry;
+
+(** Add a file, compressed if that makes it smaller. The name has to be safe and new; otherwise the result is its problem, such as
+    Archive.Duplicate. Other failures are those of AddEntry, and nothing is added then. *)
+PROCEDURE Add*(VAR w: Writer; name: STRING; content: BYTES): INTEGER;
+VAR entry: A.Entry;
+BEGIN entry.name := name; entry.kind := A.File; entry.content := content; entry.modified := w.modified
+RETURN AddEntry(w, entry)
+END Add;
+
+(** Add an empty folder. Folders with files in them need no entry of their own. The name has to be safe and new; otherwise the
+    result is its problem, such as Archive.Duplicate. Other failures are those of AddEntry, and nothing is added then. *)
+PROCEDURE AddFolder*(VAR w: Writer; name: STRING): INTEGER;
+VAR entry: A.Entry;
+BEGIN entry.name := name; entry.kind := A.Folder; entry.modified := w.modified
+RETURN AddEntry(w, entry)
+END AddFolder;
+
+(** The complete archive. `w` is unchanged and can take more entries. *)
+PROCEDURE Finish*(w: Writer): BYTES;
+RETURN w.body + (w.directory + (Little(06054B50H, 4) + Little(0, 4) + Little(w.count, 2) + Little(w.count, 2)   (* LIMITS.md#fixed-by-the-formats *)
+     + Little(LEN(w.directory), 4) + Little(LEN(w.body), 4) + Little(0, 2)))   (* LIMITS.md#fixed-by-the-formats *)
+END Finish;
+END Archive.Zip.

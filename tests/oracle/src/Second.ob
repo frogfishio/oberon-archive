@@ -1,0 +1,285 @@
+MODULE Second;
+(* A second reader for TAR and ZIP, written from POSIX, the GNU tar manual and APPNOTE and not from
+   the library, with which it shares nothing. It judges less strictly than the library: it may read
+   an archive that the library refuses, but what the library reads this must read in the same way. *)
+IMPORT P := Packed, I := Inflate, Bytes, M := Bytes.Managed, Text;
+
+CONST
+  File* = 0; Folder* = 1; SymLink* = 2; HardLink* = 3; Special* = 4;
+  Most* = 200;
+  Block = 512; Wide = 0FFFFFFFFH;
+
+TYPE
+  Entry* = RECORD
+    kind*, modified*: INTEGER; executable*: BOOLEAN;
+    name*, target*, content*: BYTES                 (* the name with the slash that may end a folder *)
+  END;
+  List* = RECORD n*: INTEGER; at*: ARRAY Most OF Entry END;
+
+VAR
+  src: BYTES; bad: BOOLEAN;                         (* what is read, and whether it broke a rule *)
+  work: ARRAY P.Size OF BYTE; packed, plain: P.Buffer;
+
+PROCEDURE At(i: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN value := 0; IF (i >= 0) & (i < LEN(src)) THEN value := src[i] ELSE bad := TRUE END
+RETURN value
+END At;
+
+(* Whether the bytes at i are this text. *)
+PROCEDURE Is(i: INTEGER; text: STRING): BOOLEAN;
+VAR k: INTEGER;
+BEGIN
+  k := 0; IF (i >= 0) & (i <= LEN(src) - LEN(text)) THEN WHILE (k < LEN(text)) & (src[i + k] = ORD(text[k])) DO INC(k) END END
+RETURN k = LEN(text)
+END Is;
+
+PROCEDURE Slice(at, count: INTEGER): BYTES;
+VAR part: Bytes.Range; value: BYTES;
+BEGIN
+  IF (at < 0) OR (count < 0) OR (at > LEN(src)) OR (count > LEN(src) - at) THEN bad := TRUE
+  ELSE part.start := at; part.count := count; ASSERT(M.CopyFrom(src, part, work, 0)); ASSERT(M.Freeze(work, count, value) = M.Ok)
+  END
+RETURN value
+END Slice;
+
+PROCEDURE Append(VAR list: List; e: Entry);
+BEGIN IF list.n = Most THEN bad := TRUE ELSE list.at[list.n] := e; INC(list.n) END
+END Append;
+
+(* ---- TAR ---- *)
+
+(* Up to the first NUL. *)
+PROCEDURE Field(at, width: INTEGER): BYTES;
+VAR n: INTEGER;
+BEGIN n := 0; WHILE (n < width) & (At(at + n) # 0) DO INC(n) END
+RETURN Slice(at, n)
+END Field;
+
+(* Octal digits after blanks, or for GNU a number in base 256, whose first byte is 128 or 255. *)
+PROCEDURE Number(at, width: INTEGER): INTEGER;
+VAR i, value: INTEGER;
+BEGIN
+  value := 0; i := 0;
+  IF At(at) >= 128 THEN
+    IF At(at) = 255 THEN value := -1 ELSIF At(at) # 128 THEN bad := TRUE END;
+    FOR i := 1 TO width - 1 DO
+      IF ABS(value) >= 40000000000000H THEN bad := TRUE; value := 0 END; value := 256 * value + At(at + i)
+    END
+  ELSE
+    WHILE (i < width) & (At(at + i) = 32) DO INC(i) END;
+    WHILE (i < width) & (At(at + i) >= 48) & (At(at + i) <= 55) DO value := 8 * value + At(at + i) - 48; INC(i) END;
+    IF (i < width) & (At(at + i) # 0) & (At(at + i) # 32) THEN bad := TRUE END
+  END
+RETURN value
+END Number;
+
+PROCEDURE Sum(at: INTEGER);
+VAR i, b, plain, signed, wanted: INTEGER;
+BEGIN
+  plain := 0; signed := 0;
+  FOR i := 0 TO Block - 1 DO
+    IF (i >= 148) & (i < 156) THEN b := 32 ELSE b := At(at + i) END;
+    INC(plain, b); IF b < 128 THEN INC(signed, b) ELSE INC(signed, b - 256) END
+  END;
+  wanted := Number(at + 148, 8); IF (wanted # plain) & (wanted # signed) THEN bad := TRUE END
+END Sum;
+
+(* A decimal number at i, which moves behind it. *)
+PROCEDURE Decimal(VAR i: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  value := 0; IF (At(i) < 48) OR (At(i) > 57) THEN bad := TRUE END;
+  WHILE ~bad & (At(i) >= 48) & (At(i) <= 57) DO
+    IF value > 100000000000000000 THEN bad := TRUE ELSE value := 10 * value + At(i) - 48; INC(i) END
+  END
+RETURN value
+END Decimal;
+
+(* Seconds with a sign and a fraction, rounded down. *)
+PROCEDURE Seconds(i, stop: INTEGER): INTEGER;
+VAR value: INTEGER; minus, more: BOOLEAN;
+BEGIN
+  minus := Is(i, "-"); IF minus THEN INC(i) END; value := Decimal(i); more := FALSE;
+  IF Is(i, ".") THEN INC(i); WHILE ~bad & (i < stop) DO IF At(i) # 48 THEN more := TRUE END; INC(i) END END;
+  IF minus THEN value := -value - ORD(more) END
+RETURN value
+END Seconds;
+
+PROCEDURE ReadTar*(data: BYTES; VAR list: List): BOOLEAN;
+VAR at, i, k, stop, size, type, wide, here: INTEGER; e: Entry; name, link, prefix: BYTES; named, linked, timed, zero: BOOLEAN; time: INTEGER; none: Entry;
+BEGIN
+  src := data; bad := FALSE; at := 0; list.n := 0; named := FALSE; linked := FALSE; timed := FALSE; wide := -1; zero := FALSE;
+  WHILE ~bad & ~zero DO
+    zero := TRUE; FOR i := at TO at + Block - 1 DO IF At(i) # 0 THEN zero := FALSE END END;
+    IF ~bad & ~zero THEN
+      Sum(at); type := At(at + 156); size := Number(at + 124, 12); here := at + Block;
+      IF (type # ORD("x")) & (type # ORD("g")) & (type # ORD("L")) & (type # ORD("K")) & (wide >= 0) THEN size := wide END;
+      IF (size < 0) OR (size > LEN(src)) THEN bad := TRUE; size := 0 END;
+      at := here + (size + Block - 1) DIV Block * Block;
+      IF type = ORD("L") THEN name := Field(here, size); named := TRUE
+      ELSIF type = ORD("K") THEN link := Field(here, size); linked := TRUE
+      ELSIF type = ORD("x") THEN
+        i := here;
+        WHILE ~bad & (i < here + size) DO
+          k := i; stop := i + Decimal(k); IF ~Is(k, " ") OR (stop <= k) OR ~Is(stop - 1, "\n") THEN bad := TRUE END; INC(k);
+          IF Is(k, "path=") THEN named := TRUE; name := Slice(k + 5, stop - k - 6)
+          ELSIF Is(k, "linkpath=") THEN linked := TRUE; link := Slice(k + 9, stop - k - 10)
+          ELSIF Is(k, "size=") THEN INC(k, 5); wide := Decimal(k)
+          ELSIF Is(k, "mtime=") THEN timed := TRUE; time := Seconds(k + 6, stop - 1)
+          END;
+          i := stop
+        END
+      ELSIF type # ORD("g") THEN
+        e := none; e.executable := ODD(Number(here - Block + 100, 8) DIV 64);
+        IF timed THEN e.modified := time ELSE e.modified := Number(here - Block + 136, 12) END;
+        IF named THEN e.name := name
+        ELSE
+          e.name := Field(here - Block, 100); prefix := Field(here - Block + 345, 155);
+          IF Is(here - Block + 257, "ustar\0") & (LEN(prefix) > 0) THEN e.name := prefix + (Text.Encode("/") + e.name) END
+        END;
+        IF ~linked THEN link := Field(here - Block + 157, 100) END;
+        IF type = 0 THEN
+          e.kind := File; IF LEN(e.name) > 0 THEN IF e.name[LEN(e.name) - 1] = 47 THEN e.kind := Folder END END
+        ELSIF (type = 48) OR (type = 55) THEN e.kind := File
+        ELSIF type = 49 THEN e.kind := HardLink
+        ELSIF type = 50 THEN e.kind := SymLink
+        ELSIF type = 53 THEN e.kind := Folder
+        ELSIF (type = 51) OR (type = 52) OR (type = 54) THEN e.kind := Special
+        ELSE bad := TRUE
+        END;
+        IF e.kind = File THEN e.content := Slice(here, size) END;
+        IF (e.kind = SymLink) OR (e.kind = HardLink) THEN e.target := link END;
+        Append(list, e); named := FALSE; linked := FALSE; timed := FALSE; wide := -1
+      END
+    END
+  END
+RETURN ~bad
+END ReadTar;
+
+(* ---- ZIP ---- *)
+
+(* The lowest byte first. *)
+PROCEDURE Little(at, count: INTEGER): INTEGER;
+VAR i, value: INTEGER;
+BEGIN
+  value := 0;
+  FOR i := count - 1 TO 0 BY -1 DO IF value > 7FFFFFFFFFFFFFH THEN bad := TRUE; value := 0 END; value := 256 * value + At(at + i) END
+RETURN value
+END Little;
+
+(* Seconds since 1970 of a date of the Gregorian calendar, counted in years that begin in March. *)
+PROCEDURE FromDate*(year, month, day, hour, minute, second: INTEGER): INTEGER;
+VAR days: INTEGER;
+BEGIN
+  IF month < 3 THEN DEC(year); INC(month, 12) END;
+  days := 365 * year + year DIV 4 - year DIV 100 + year DIV 400 + (153 * (month - 3) + 2) DIV 5 + day - 1 - 719468
+RETURN ((days * 24 + hour) * 60 + minute) * 60 + second
+END FromDate;
+
+(* 0 when there is no such time. *)
+PROCEDURE FromDos*(date, time: INTEGER): INTEGER;
+VAR year, month, day, next, value: INTEGER;
+BEGIN
+  value := 0; year := 1980 + date DIV 512; month := date DIV 32 MOD 16; day := date MOD 32;
+  IF (month > 0) & (month < 13) & (day > 0) & (time DIV 2048 < 24) & (time DIV 32 MOD 64 < 60) & (time MOD 32 < 30) THEN
+    IF month = 12 THEN next := FromDate(year + 1, 1, 1, 0, 0, 0) ELSE next := FromDate(year, month + 1, 1, 0, 0, 0) END;
+    value := FromDate(year, month, day, time DIV 2048, time DIV 32 MOD 64, time MOD 32 * 2);
+    IF value >= next THEN value := 0 END
+  END
+RETURN value
+END FromDos;
+
+(* The data of an entry, unpacked and checked. *)
+PROCEDURE Content(at, method, count, size, crc: INTEGER): BYTES;
+VAR part: Bytes.Range; value: BYTES; i: INTEGER;
+BEGIN
+  IF (at < 0) OR (at > LEN(src)) OR (count > LEN(src) - at) THEN bad := TRUE END;
+  IF ~bad THEN
+    part.start := at; part.count := count; ASSERT(M.CopyFrom(src, part, packed.at, 0)); packed.n := count; P.Align(packed); P.Clear(plain);
+    IF method = 0 THEN FOR i := 0 TO count - 1 DO plain.at[i] := packed.at[i] END; plain.n := count
+    ELSIF method # 8 THEN bad := TRUE
+    ELSIF (size > P.Size) OR (I.Decode(packed, I.Deflate, size, plain) # I.Ok) THEN bad := TRUE
+    END;
+    IF ~bad & (plain.n = size) THEN
+      IF P.CRC(plain, 0, size) # crc THEN bad := TRUE ELSE ASSERT(M.Freeze(plain.at, size, value) = M.Ok) END
+    ELSE bad := TRUE
+    END
+  END
+RETURN value
+END Content;
+
+PROCEDURE ReadZip*(data: BYTES; VAR list: List): BOOLEAN;
+VAR
+  end, at, i, k, count, number, start, names, extra, stop, id, size, packedSize, place, mode, type: INTEGER;
+  e: Entry; none: Entry; content: BYTES;
+BEGIN
+  src := data; bad := FALSE; list.n := 0; end := LEN(src) - 22;
+  WHILE (end >= 0) & ~(Is(end, "PK\u{5}\u{6}") & (end + 22 + Little(end + 20, 2) <= LEN(src))) DO DEC(end) END;
+  IF end < 0 THEN bad := TRUE END;
+  count := Little(end + 10, 2); start := Little(end + 16, 4);
+  IF Is(end - 20, "PK\u{6}\u{7}") THEN
+    at := Little(end - 12, 8); IF ~Is(at, "PK\u{6}\u{6}") THEN bad := TRUE END; count := Little(at + 32, 8); start := Little(at + 48, 8)
+  END;
+  at := start; number := 0;
+  WHILE ~bad & (number < count) DO
+    e := none; IF ~Is(at, "PK\u{1}\u{2}") THEN bad := TRUE END;
+    e.modified := FromDos(Little(at + 14, 2), Little(at + 12, 2));
+    packedSize := Little(at + 20, 4); size := Little(at + 24, 4); names := Little(at + 28, 2); place := Little(at + 42, 4);
+    mode := Little(at + 40, 2); e.name := Slice(at + 46, names); extra := at + 46 + names; stop := extra + Little(at + 30, 2);
+    WHILE ~bad & (extra + 4 <= stop) DO
+      id := Little(extra, 2); k := Little(extra + 2, 2); i := extra + 4; INC(extra, 4 + k);
+      IF id = 1 THEN
+        IF size = Wide THEN size := Little(i, 8); INC(i, 8) END; IF packedSize = Wide THEN packedSize := Little(i, 8); INC(i, 8) END;
+        IF place = Wide THEN place := Little(i, 8) END
+      ELSIF (id = 5455H) & (k >= 5) & ODD(At(i)) THEN
+        e.modified := Little(i + 1, 4); IF e.modified >= 80000000H THEN DEC(e.modified, 100000000H) END
+      END
+    END;
+    IF ~bad THEN
+      IF ~Is(place, "PK\u{3}\u{4}") THEN bad := TRUE END;
+      content := Content(place + 30 + Little(place + 26, 2) + Little(place + 28, 2), Little(at + 10, 2), packedSize, size, Little(at + 16, 4))
+    END;
+    type := mode DIV 4096; e.executable := ODD(mode DIV 64);
+    IF type = 10 THEN e.kind := SymLink; e.target := content
+    ELSIF type = 4 THEN e.kind := Folder
+    ELSIF (type # 0) & (type # 1) & (type # 8) THEN e.kind := Special
+    ELSE e.kind := File; IF LEN(e.name) > 0 THEN IF e.name[LEN(e.name) - 1] = 47 THEN e.kind := Folder END END
+    END;
+    IF e.kind = File THEN e.content := content END;
+    Append(list, e); INC(number); at := stop + Little(at + 32, 2)
+  END
+RETURN ~bad
+END ReadZip;
+
+PROCEDURE Read*(tar: BOOLEAN; data: BYTES; VAR list: List): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN IF tar THEN ok := ReadTar(data, list) ELSE ok := ReadZip(data, list) END
+RETURN ok
+END Read;
+
+(* Whether a link leads out of the folder, for the plain targets of these tests: some ../ and then a name. A hard link leads where the
+   earlier entry with exactly that name does, seen from its own place; without such an entry, or if that leads out itself, it is out too. *)
+PROCEDURE Outside*(list: List; i: INTEGER): BOOLEAN;
+VAR k, up, deep: INTEGER; out: BOOLEAN; name, way: BYTES;
+BEGIN
+  name := list.at[i].name; way := list.at[i].target; out := FALSE; k := i;
+  WHILE ~out & (list.at[k].kind = HardLink) DO
+    REPEAT DEC(k) UNTIL (k < 0) OR (list.at[k].name = way);
+    IF k < 0 THEN out := TRUE; k := 0 ELSE out := (list.at[k].kind = Folder) OR Outside(list, k); way := list.at[k].target END
+  END;
+  up := 0; WHILE (3 * up + 2 < LEN(way)) & (way[3 * up] = 46) & (way[3 * up + 1] = 46) & (way[3 * up + 2] = 47) DO INC(up) END;
+  deep := 0; FOR k := 0 TO LEN(name) - 1 DO IF name[k] = 47 THEN INC(deep) END END
+RETURN out OR (up > deep)
+END Outside;
+
+PROCEDURE Same*(a, b: Entry): BOOLEAN;
+RETURN (a.kind = b.kind) & (a.modified = b.modified) & (a.executable = b.executable) & (a.name = b.name) & (a.target = b.target) & (a.content = b.content)
+END Same;
+
+PROCEDURE SameList*(a, b: List): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF a.n = b.n THEN WHILE (i < a.n) & Same(a.at[i], b.at[i]) DO INC(i) END END
+RETURN (a.n = b.n) & (i = a.n)
+END SameList;
+END Second.

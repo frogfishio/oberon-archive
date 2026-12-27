@@ -1,0 +1,174 @@
+(** Internal: judges the name of an entry by itself and against the entries before it. Programs call Archive.CheckName. *)
+MODULE Archive.Names;
+IMPORT A := Archive, Index := Archive.Index, D := Archive.Data, Text;
+
+CONST
+  Between = 1;                  (* sorts before anything a key can contain *)
+  Slash = 47; Backslash = 92; Dot = 46; Blank = 32;
+
+(* What stays the same when two names lead to the same place: empty and "." components are gone, both slashes are alike, and so are the
+   ASCII letters in both cases. What a system does with other letters is its own matter, see LIMITS.md. *)
+PROCEDURE Key(name: STRING): BYTES;
+VAR text: BYTES; b: ARRAY A.MaxName + 1 OF BYTE; i, n, start, size, c: INTEGER;
+BEGIN
+  text := D.Encoded(name); i := 0; n := 0;
+  WHILE i < LEN(text) DO
+    start := n; IF n > 0 THEN b[n] := Between; INC(n) END;
+    size := 0;
+    WHILE (i < LEN(text)) & (text[i] # Slash) & (text[i] # Backslash) DO
+      c := text[i]; IF (c >= ORD("A")) & (c <= ORD("Z")) THEN INC(c, 32) END;
+      b[n] := c; INC(n); INC(size); INC(i)
+    END;
+    IF (size = 0) OR (size = 1) & (b[n - 1] = Dot) THEN n := start END;
+    INC(i)
+  END
+RETURN D.Freeze(b, n)
+END Key;
+
+PROCEDURE Separator(): BYTES;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := Between
+RETURN BYTES(one)
+END Separator;
+
+PROCEDURE CanBeFile(name: STRING): BOOLEAN;
+VAR n: INTEGER;
+BEGIN n := LEN(name)
+RETURN (n > 0) & (name # ".") & (name[n - 1] # "/") & (name[n - 1] # "\\")
+     & ~Text.EndsWith(name, "/.") & ~Text.EndsWith(name, "\\.")
+END CanBeFile;
+
+PROCEDURE Prefix(short, long: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < LEN(short)) & (i < LEN(long)) & (short[i] = long[i]) DO INC(i) END
+RETURN i = LEN(short)
+END Prefix;
+
+(** Return Ok or the worst problem of the name, by itself or next to the names in `seen`. `key` is what to Remember once the entry
+   is really there. It is empty if the name could not be extracted next to those before it, and for the folder extracted to. A folder is
+   remembered with a separator at its end, so the keys never hold both a file and something below it, and one look at the neighbours
+   decides. *)
+PROCEDURE Judge*(seen: Index.Set; name: STRING; folder: BOOLEAN; VAR key: BYTES): INTEGER;
+VAR status, clash: INTEGER; own, inside, below, above, none: BYTES;
+BEGIN
+  key := none;
+  status := A.CheckName(name);
+  IF ((status = A.Ok) OR (status = A.NotPortable)) & ~folder & ~CanBeFile(name) THEN
+    status := A.EmptyName
+  END;
+  IF (status = A.Ok) OR (status = A.NotPortable) THEN
+    own := Key(name); clash := A.Ok;
+    IF LEN(own) > 0 THEN                        (* else the folder extracted to, always there *)
+      inside := own + Separator();
+      Index.Neighbours(seen, own, below, above);
+      IF above = own THEN
+        IF folder THEN clash := A.Conflict ELSE clash := A.Duplicate END
+      ELSIF (LEN(above) > 0) & Prefix(inside, above) THEN
+        IF ~folder THEN clash := A.Conflict ELSIF above = inside THEN clash := A.Duplicate END
+      END;
+      IF (clash = A.Ok) & (LEN(below) > 0) & (below[LEN(below) - 1] # 1) & (LEN(below) < LEN(own))
+         & Prefix(below, own) & (own[LEN(below)] = 1) THEN clash := A.Conflict END;
+      IF clash # A.Ok THEN status := clash
+      ELSIF folder THEN key := inside
+      ELSE key := own
+      END
+    END
+  END
+RETURN status
+END Judge;
+
+(** Count a key from Judge as used by an entry. *)
+PROCEDURE Remember*(VAR seen: Index.Set; key: BYTES);
+BEGIN IF LEN(key) > 0 THEN Index.Insert(seen, key) END
+END Remember;
+
+(* How many folders the entry lies in, at least. On POSIX a backslash is part of a name, and on Windows a part of dots and blanks is
+   none. *)
+PROCEDURE Depth(name: STRING): INTEGER;
+VAR i, c, parts: INTEGER; real: BOOLEAN;
+BEGIN
+  parts := 0; real := FALSE;
+  FOR i := 0 TO LEN(name) - 1 DO
+    c := ORD(name[i]);
+    IF c = Slash THEN real := FALSE ELSIF ~real & (c # Dot) & (c # Blank) THEN real := TRUE; INC(parts) END
+  END;
+  IF parts > 0 THEN DEC(parts) END
+RETURN parts
+END Depth;
+
+(* Whether a link stays in the folder, by its text and under the rules of POSIX and Windows together. `up` is how often it may begin with
+   ".." for that. A ".." behind another name is refused: that name can be a link itself, and then nobody can tell by the text where the
+   ".." leads. If every link of an archive passes, no way through several of them leads out either. *)
+PROCEDURE StaysInside(target: STRING; up: INTEGER): BOOLEAN;
+VAR i, start: INTEGER; dots, down, inside: BOOLEAN;
+BEGIN
+  i := 0; down := FALSE;
+  inside := (LEN(target) = 0) OR (target[0] # "/") & (target[0] # "\\") & ((LEN(target) = 1) OR (target[1] # ":"));
+  WHILE inside & (i < LEN(target)) DO
+    start := i; dots := TRUE;
+    WHILE (i < LEN(target)) & (target[i] # "/") & (target[i] # "\\") DO
+      dots := dots & ((target[i] = ".") OR (target[i] = " ")); INC(i)
+    END;
+    IF dots & (i - start > 1) & (target[start] = ".") & (target[start + 1] = ".") THEN
+      DEC(up); inside := ~down & (up >= 0) & (i - start = 2)
+    ELSIF ~dots THEN down := TRUE END;
+    INC(i)
+  END
+RETURN inside
+END StaysInside;
+
+PROCEDURE Refuse(VAR entry: A.Entry; found: INTEGER);
+BEGIN IF (found # A.Ok) & ((entry.problem = A.Ok) OR (entry.problem = A.NotPortable)) THEN entry.problem := found END
+END Refuse;
+
+(** Set the target of a symbolic link whose name was judged already, and `entry.problem` if it has a worse one with the target. The
+    target counts from the folder that the link lies in. *)
+PROCEDURE JudgeTarget*(VAR entry: A.Entry; target: BYTES);
+BEGIN
+  IF ~D.Decode(target, entry.target) THEN Refuse(entry, A.BadEncoding)
+  ELSIF ~StaysInside(entry.target, Depth(entry.name)) THEN Refuse(entry, A.OutsideTarget) END
+END JudgeTarget;
+
+(* The key of an entry with something behind it that no key contains, so that the text of a symbolic link can follow. *)
+PROCEDURE Marked(key: BYTES): BYTES;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := Between + 1
+RETURN key + BYTES(one)
+END Marked;
+
+(* Whether `target` names an entry in `seen` other than the one with `key`, and not a folder. If that is a symbolic link, `way` is where
+   it leads; for a file it is empty. *)
+PROCEDURE Known(seen, links: Index.Set; key: BYTES; target: STRING; VAR way: BYTES): BOOLEAN;
+VAR status: INTEGER; own, below, above, none: BYTES; found: BOOLEAN;
+BEGIN
+  status := A.CheckName(target); found := FALSE; way := none;
+  IF (status = A.Ok) OR (status = A.NotPortable) THEN
+    own := Key(target); Index.Neighbours(seen, own, below, above);
+    found := (LEN(own) > 0) & (above = own) & (own # key);
+    IF found THEN
+      own := Marked(own); Index.Neighbours(links, own, below, above);
+      IF (LEN(above) > 0) & Prefix(own, above) THEN way := D.Slice(above, LEN(own), LEN(above) - LEN(own)) END
+    END
+  END
+RETURN found
+END Known;
+
+(** The same for a TAR, where a hard link can be one more name of a symbolic link. That name leads somewhere else if it lies in another
+    folder, so the way is judged again from there. A hard link counts from the folder extracted to and must name an earlier entry
+    exactly: programs write it like that, and about any other name nobody can say what it leads to. `links` holds where each symbolic
+    link leads. A refused one leads out, for every hard link to it. `key` is the one from Judge. *)
+PROCEDURE JudgeLink*(VAR entry: A.Entry; target: BYTES; seen: Index.Set; VAR links: Index.Set; key: BYTES);
+VAR way: BYTES; text: STRING;
+BEGIN
+  way := target;
+  IF entry.kind = A.SymLink THEN JudgeTarget(entry, target)
+  ELSIF ~D.Decode(target, entry.target) THEN Refuse(entry, A.BadEncoding)
+  ELSIF ~Known(seen, links, key, entry.target, way) OR ~D.Decode(way, text) OR ~StaysInside(text, Depth(entry.name)) THEN
+    Refuse(entry, A.OutsideTarget)
+  END;
+  IF (entry.problem # A.Ok) & (entry.problem # A.NotPortable) THEN way := Text.Encode("/") END;
+  IF (LEN(key) > 0) & (LEN(way) > 0) THEN Index.Insert(links, Marked(key) + way) END
+END JudgeLink;
+END Archive.Names.

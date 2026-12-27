@@ -1,0 +1,420 @@
+MODULE Main;
+(* ZIP archives built and damaged by hand: headers that disagree, shared bytes, bombs and limits. *)
+IMPORT A := Archive, Zip := Archive.Zip, Deflate := Compress.Deflate, CRC32 := Hash.CRC32, Text, M := Bytes.Managed;
+
+CONST Local = 30; Record = 46;
+
+VAR scratch: ARRAY 4000000 OF BYTE;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR i: INTEGER; part: BYTES;
+BEGIN
+  FOR i := 0 TO count - 1 DO scratch[i] := data[start + i] END;
+  ASSERT(M.Freeze(scratch, count, part) = M.Ok)
+RETURN part
+END Part;
+
+PROCEDURE Num(value, width: INTEGER): BYTES;
+VAR a: ARRAY 12 OF BYTE; i: INTEGER; bytes: BYTES;
+BEGIN
+  FOR i := 0 TO width - 1 DO a[i] := value MOD 256; value := value DIV 256 END;
+  ASSERT(M.Freeze(a, width, bytes) = M.Ok)
+RETURN bytes
+END Num;
+
+PROCEDURE Patch(data: BYTES; at, value, width: INTEGER): BYTES;
+RETURN Part(data, 0, at) + Num(value, width) + Part(data, at + width, LEN(data) - at - width)
+END Patch;
+
+PROCEDURE CRC(data: BYTES): INTEGER;
+VAR i, value: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(data) - 1 DO scratch[i] := data[i] END;
+  ASSERT(CRC32.Checksum(scratch, 0, LEN(data), value))
+RETURN value
+END CRC;
+
+(* An archive with one entry, made field by field after APPNOTE 4.3. `size` is what it declares. *)
+PROCEDURE Made(flags, method, crc, size: INTEGER; name, packed, extra, after: BYTES; attributes, host: INTEGER): BYTES;
+VAR common, local: BYTES;
+BEGIN
+  common := Num(20, 2) + Num(flags, 2) + Num(method, 2) + Num(6000H, 2) + Num(5A21H, 2)
+    + Num(crc, 4) + Num(LEN(packed), 4) + Num(size, 4) + Num(LEN(name), 2) + Num(LEN(extra), 2);
+  local := Text.Encode("PK\u{3}\u{4}") + common + name + extra + packed + after
+RETURN local + Text.Encode("PK\u{1}\u{2}") + Num(20, 1) + Num(host, 1) + common + Num(0, 6)
+    + Num(attributes, 4) + Num(0, 4) + name + extra
+    + Text.Encode("PK\u{5}\u{6}") + Num(0, 4) + Num(1, 2) + Num(1, 2)
+    + Num(Record + LEN(name) + LEN(extra), 4) + Num(LEN(local), 4) + Num(0, 2)
+END Made;
+
+(* The usual one: a stored file named "a" with content "hello". The local header is at 0, the
+   data at 31, the directory at 36 and the end record at 83. *)
+PROCEDURE Simple(): BYTES;
+VAR none: BYTES;
+RETURN Made(0, 0, 3610A686H, 5, Text.Encode("a"), Text.Encode("hello"), none, none, 0, 3)
+END Simple;
+
+PROCEDURE Told(data: BYTES): STRING;
+VAR r: Zip.Reader; e, last: A.Entry; status: INTEGER; said: STRING;
+BEGIN
+  status := Zip.Open(r, data); IF status = A.Ok THEN status := Zip.Next(r, e) END;
+  WHILE (status = A.Ok) OR (status = A.Unsafe) DO
+    said := said + (Text.FromInt(e.problem) + " " + Text.FromInt(e.kind) + " " + e.name + ">" + e.target
+      + " " + Text.FromInt(LEN(e.content)) + "; ");
+    ASSERT((status = A.Ok) = (e.problem = A.Ok));
+    last := e; status := Zip.Next(r, e)
+  END;
+  ASSERT((Zip.Next(r, e) = status) & (e.name = last.name) & (e.content = last.content) & (e.problem = last.problem));
+  ASSERT((status = A.Done) = (Zip.ErrorAt(r) = -1))
+RETURN said + Text.FromInt(status) + "@" + Text.FromInt(Zip.ErrorAt(r))
+END Told;
+
+PROCEDURE Says(data: BYTES; wanted: STRING): BOOLEAN;
+RETURN Told(data) = wanted
+END Says;
+
+PROCEDURE Text10(): BYTES;
+RETURN Text.Encode("ten bytes.ten bytes.ten bytes.ten bytes.ten bytes.ten bytes.")
+END Text10;
+
+PROCEDURE TestWriter;
+VAR w, again, flagged: Zip.Writer; r: Zip.Reader; e, back: A.Entry; first: BYTES;
+BEGIN
+  ASSERT((LEN(Zip.Finish(w)) = 22) & Says(Zip.Finish(w), "1@-1"));
+  ASSERT((Zip.Add(w, "a", Text10()) = A.Ok) & (Zip.Add(again, "a", Text10()) = A.Ok));
+  first := Zip.Finish(w); ASSERT((first = Zip.Finish(w)) & (first = Zip.Finish(again)) & (LEN(first) < 100 + 60));
+  ASSERT(Zip.Open(r, first) = A.Ok);
+  ASSERT((Zip.Next(r, back) = A.Ok) & (back.modified = 315532800) & ~back.executable & (back.content = Text10()));
+  e.name := "run"; e.executable := TRUE; e.modified := 1234567891; e.content := Text.Encode("two");
+  e.target := "ignored"; e.problem := A.Corrupt;
+  ASSERT(Zip.AddEntry(w, e) = A.Unsupported); e.kind := A.File; ASSERT(Zip.AddEntry(w, e) = A.Ok);   (* a new entry has no kind *)
+  w.modified := 951782400; ASSERT(Zip.Add(w, "leap", e.content) = A.Ok); ASSERT(Zip.AddFolder(w, "d") = A.Ok);
+  ASSERT(Zip.Open(r, Zip.Finish(w)) = A.Ok); ASSERT(Zip.Next(r, back) = A.Ok);
+  ASSERT((Zip.Next(r, back) = A.Ok) & (back.name = "run") & back.executable & (back.modified = 1234567890));
+  ASSERT((back.content = e.content) & (back.target = "") & (back.rawName = Text.Encode("run")));
+  ASSERT((Zip.Next(r, back) = A.Ok) & (back.modified = 951782400) & ~back.executable);     (* 2000-02-29 *)
+  ASSERT((Zip.Next(r, back) = A.Ok) & (back.name = "d/") & (back.kind = A.Folder));
+  ASSERT(Zip.Next(r, back) = A.Done);
+  first := Zip.Finish(w); e.name := "new";
+  e.modified := -1; ASSERT(Zip.AddEntry(w, e) = A.InvalidRange);
+  e.modified := 4354819200; ASSERT(Zip.AddEntry(w, e) = A.InvalidRange);
+  e.modified := 0; e.kind := A.HardLink; ASSERT(Zip.AddEntry(w, e) = A.Unsupported);
+  e.kind := A.Folder; ASSERT(Zip.AddEntry(w, e) = A.InvalidRange);
+  e.kind := A.File; e.name := "../new"; ASSERT(Zip.AddEntry(w, e) = A.ParentPath);
+  ASSERT(Zip.Finish(w) = first);
+  e.name := "new\u{e9}"; e.modified := 4354819199; ASSERT(Zip.AddEntry(w, e) = A.Ok);
+  first := Zip.Finish(again);
+  ASSERT((first[7] = 0) & (Zip.Add(flagged, "\u{e9}", back.content) = A.Ok)); first := Zip.Finish(flagged);
+  ASSERT((first[7] = 8) & (first[LEN(first) - 22 - 48 + 9] = 8));                          (* UTF-8 *)
+  ASSERT((Zip.Find(Zip.Finish(w), "new\u{e9}", back) = A.Ok) & (back.modified = 4354819198))
+END TestWriter;
+
+(* Change `width` bytes of the simple archive. *)
+PROCEDURE Changed(at, value, width: INTEGER; wanted: STRING): BOOLEAN;
+RETURN Says(Patch(Simple(), at, value, width), wanted)
+END Changed;
+
+PROCEDURE Zeros(count: INTEGER): BYTES;
+VAR i: INTEGER; value: BYTES;
+BEGIN
+  FOR i := 0 TO count - 1 DO scratch[i] := 0 END; ASSERT(M.Freeze(scratch, count, value) = M.Ok)
+RETURN value
+END Zeros;
+
+PROCEDURE TestHeaders;
+VAR r: Zip.Reader; e: A.Entry; i, status: INTEGER; good: STRING;
+BEGIN
+  good := "0 101 a> 5; 1@-1";
+  ASSERT((Zip.Next(r, e) = A.InvalidState) & (Zip.ErrorAt(r) = -1));
+  ASSERT((LEN(Simple()) = 105) & Says(Simple(), good));
+  FOR i := 0 TO 104 DO ASSERT((Zip.Open(r, Part(Simple(), 0, i)) = A.Truncated) & (Zip.ErrorAt(r) = i)) END;
+  ASSERT(Says(Text.Encode("this is not an archive"), "14@0"));
+  (* The local header must say what the directory says. *)
+  ASSERT(Changed(0, 0, 1, "14@0") & Changed(6, 2048, 2, "14@0") & Changed(6, 8, 2, "14@0") & Changed(6, 1, 2, "14@0"));
+  ASSERT(Changed(8, 8, 2, "14@0") & Changed(14, 1, 4, "14@0") & Changed(14, 0, 4, "14@0"));
+  ASSERT(Changed(18, 4, 4, "14@0") & Changed(22, 6, 4, "14@0") & Changed(22, 0, 4, "14@0"));
+  ASSERT(Changed(26, 2, 2, "14@0") & Changed(26, 65535, 2, "14@0") & Changed(28, 1, 2, "14@0") & Changed(30, 98, 1, "14@0"));
+  ASSERT(Changed(10, 1, 4, good));                                          (* its time is not used *)
+  (* The content must be what the headers say. *)
+  ASSERT(Changed(31, 72, 1, "14@0"));
+  (* The directory itself. *)
+  ASSERT(Changed(36, 0, 1, "14@36") & Changed(36 + 28, 2, 2, "14@36") & Changed(36 + 30, 1, 2, "14@36"));
+  ASSERT(Changed(36 + 32, 1, 2, "14@36") & Changed(36 + 20, 4, 4, "14@36") & Changed(36 + 42, 1, 4, "14@1"));
+  ASSERT(Changed(36 + 42, 7FFFFFFFH, 4, "14@2147483647") & Changed(36 + 14, 0, 2, good));
+  (* The end record. *)
+  ASSERT(Changed(83 + 16, 35, 4, "14@83") & Changed(83 + 12, 46, 4, "14@83") & Changed(83 + 8, 2, 4, "15@83"));
+  ASSERT(Changed(83 + 8, 20002H, 4, "14@83") & Changed(83 + 8, 0, 4, "14@36"));
+  ASSERT(Changed(83 + 4, 1, 2, "15@83") & Changed(83 + 6, 1, 2, "15@83") & Changed(83 + 20, 1, 2, "13@105"));
+  status := Zip.Open(r, Simple() + Text.Encode("xyz")); ASSERT((status = A.TrailingData) & (Zip.ErrorAt(r) = 105));
+  ASSERT(Says(Patch(Simple(), 83 + 20, 3, 2) + Text.Encode("xyz"), good));
+  (* Zero bytes that fill the last block, as bsdtar writes them to a pipe. *)
+  ASSERT(Says(Simple() + Zeros(9000), good) & Says(Simple() + Zeros(70000), good) & Says(Simple() + Zeros(9) + Num(1, 1), "16@105"));
+  (* A comment that hides a second end record: which one counts? *)
+  ASSERT(Says(Patch(Simple(), 83 + 20, 22, 2) + Part(Simple(), 83, 22), "14@83"));
+  ASSERT(Says(Text.Encode("#!") + Simple(), "14@85"))
+END TestHeaders;
+
+PROCEDURE TestUnsupported;
+VAR none, name, five: BYTES;
+BEGIN
+  name := Text.Encode("a"); five := Text.Encode("hello");
+  ASSERT(Says(Made(1, 0, 3610A686H, 5, name, five, none, none, 0, 3), "15@36"));          (* encrypted *)
+  ASSERT(Says(Made(65, 0, 3610A686H, 5, name, five, none, none, 0, 3), "15@36"));
+  ASSERT(Says(Made(32, 0, 3610A686H, 5, name, five, none, none, 0, 3), "15@36"));         (* a patch *)
+  ASSERT(Says(Made(8192, 0, 3610A686H, 5, name, five, none, none, 0, 3), "15@36"));       (* hidden headers *)
+  ASSERT(Says(Made(0, 12, 3610A686H, 5, name, five, none, none, 0, 3), "15@36"));         (* bzip2 *)
+  ASSERT(Says(Made(0, 99, 3610A686H, 5, name, five, none, none, 0, 3), "15@36"));         (* AES *)
+  ASSERT(Changed(36 + 6, 64, 2, "15@36") & Changed(36 + 34, 1, 2, "15@36"));              (* version, volume *)
+  (* All ones say that ZIP64 fields follow. Here there are none. *)
+  ASSERT(Changed(36 + 20, 0FFFFFFFFH, 4, "14@36") & Changed(36 + 24, 0FFFFFFFFH, 4, "14@36") & Changed(36 + 42, 0FFFFFFFFH, 4, "14@36"));
+  ASSERT(Changed(18, 0FFFFFFFFH, 4, "14@0") & Changed(22, 0FFFFFFFFH, 4, "14@0"));
+  ASSERT(Changed(83 + 12, 0FFFFFFFFH, 4, "14@83") & Changed(83 + 16, 0FFFFFFFFH, 4, "14@83"));
+  ASSERT(Says(Part(Simple(), 0, 83) + Text.Encode("PK\u{6}\u{7}") + Num(0, 8) + Num(0, 8) + Part(Simple(), 83, 22), "14@83"))
+END TestUnsupported;
+
+(* The simple archive with every number in its ZIP64 place. The local header is at 0, its ZIP64
+   field at 31, the data at 51, the directory at 56, its ZIP64 field at 103, the ZIP64 end record
+   at 131, the locator at 187, the end record at 207. *)
+PROCEDURE Wide(): BYTES;
+VAR ones, common: BYTES;
+BEGIN
+  ones := Num(0FFFFFFFFH, 4);
+  common := Num(45, 2) + Num(0, 4) + Num(6000H, 2) + Num(5A21H, 2) + Num(3610A686H, 4) + ones + ones + Num(1, 2)
+RETURN Text.Encode("PK\u{3}\u{4}") + common + Num(20, 2) + Text.Encode("a") + Num(1, 2) + Num(16, 2) + Num(5, 8) + Num(5, 8)
+  + Text.Encode("hello")
+  + Text.Encode("PK\u{1}\u{2}") + Num(45, 1) + Num(3, 1) + common + Num(28, 2) + Num(0, 2) + Num(0, 2) + Num(0, 2) + Num(0, 4)
+  + ones + Text.Encode("a") + Num(1, 2) + Num(24, 2) + Num(5, 8) + Num(5, 8) + Num(0, 8)
+  + Text.Encode("PK\u{6}\u{6}") + Num(44, 8) + Num(45, 2) + Num(45, 2) + Num(0, 8) + Num(1, 8) + Num(1, 8) + Num(75, 8) + Num(56, 8)
+  + Text.Encode("PK\u{6}\u{7}") + Num(0, 4) + Num(131, 8) + Num(1, 4)
+  + Text.Encode("PK\u{5}\u{6}") + Num(0, 4) + Num(65535, 2) + Num(65535, 2) + ones + ones + Num(0, 2)
+END Wide;
+
+PROCEDURE Widely(at, value, width: INTEGER; wanted: STRING): BOOLEAN;
+RETURN Says(Patch(Wide(), at, value, width), wanted)
+END Widely;
+
+PROCEDURE TestWide;
+CONST Huge = 4611686018427387904;
+VAR good: STRING; i: INTEGER; r: Zip.Reader; e: A.Entry; limits: A.Limits;
+BEGIN
+  good := "0 101 a> 5; 1@-1"; ASSERT((LEN(Wide()) = 229) & Says(Wide(), good));
+  FOR i := 0 TO 228 DO ASSERT((Zip.Open(r, Part(Wide(), 0, i)) = A.Truncated) & (Zip.ErrorAt(r) = i)) END;
+  (* A 32-bit number may stand next to its 64-bit one if it says the same. *)
+  ASSERT(Widely(18, 5, 4, good) & Widely(22, 5, 4, good) & Widely(18, 4, 4, "14@0") & Widely(22, 6, 4, "14@0"));
+  ASSERT(Widely(56 + 20, 5, 4, "14@56") & Widely(56 + 24, 5, 4, "14@56") & Widely(56 + 42, 0, 4, good) & Widely(56 + 42, 1, 4, "14@56"));
+  ASSERT(Says(Patch(Patch(Wide(), 56 + 20, 5, 4), 56 + 42, 0, 4), good) & Says(Patch(Patch(Wide(), 56 + 20, 4, 4), 56 + 42, 0, 4), "14@56"));
+  ASSERT(Widely(215, 1, 2, good) & Widely(217, 1, 2, good) & Widely(219, 75, 4, good) & Widely(223, 56, 4, good));
+  ASSERT(Widely(215, 2, 2, "14@207") & Widely(217, 2, 2, "14@207") & Widely(219, 74, 4, "14@207") & Widely(223, 57, 4, "14@207"));
+  (* The numbers must fit the real data, and none may trap. *)
+  ASSERT(Widely(35, 4, 8, "14@0") & Widely(43, 6, 8, "14@0") & Widely(35, Huge, 8, "14@0") & Widely(43, -1, 8, "14@0"));
+  ASSERT(Widely(107, 4, 8, "14@56") & Widely(115, Huge, 8, "14@56") & Widely(115, -1, 8, "14@56"));
+  ASSERT(Widely(123, 1, 8, "14@1") & Widely(123, -1, 8, "14@9223372036854775807") & Widely(123, 100000000H, 8, "14@4294967296"));
+  ASSERT(Widely(171, 74, 8, "14@131") & Widely(171, -1, 8, "14@131") & Widely(171, Huge, 8, "14@131"));
+  ASSERT(Widely(179, 57, 8, "14@131") & Widely(179, -1, 8, "14@131") & Widely(179, 100000038H, 8, "14@131"));
+  ASSERT(Widely(155, 2, 8, "15@131") & Says(Patch(Patch(Wide(), 155, 2, 8), 163, 2, 8), "14@131"));
+  ASSERT(Says(Patch(Patch(Wide(), 155, Huge, 8), 163, Huge, 8), "12@131") & Says(Patch(Patch(Wide(), 155, -1, 8), 163, -1, 8), "12@131"));
+  (* The locator and the record it leads to. *)
+  ASSERT(Widely(187, 0, 1, "14@207") & Widely(195, 130, 8, "14@187") & Widely(195, 132, 8, "14@187") & Widely(195, -1, 8, "14@187"));
+  ASSERT(Widely(131, 0, 1, "14@187") & Widely(135, 45, 8, "14@131") & Widely(135, -1, 8, "14@131"));
+  ASSERT(Widely(191, 1, 4, "15@187") & Widely(203, 2, 4, "15@187") & Widely(203, 0, 4, good));
+  ASSERT(Widely(147, 1, 4, "15@131") & Widely(151, 1, 4, "15@131") & Widely(211, 65535, 2, good) & Widely(211, 1, 2, "14@207"));
+  (* The fields themselves: too short, too long, or gone. *)
+  ASSERT(Widely(33, 8, 2, "14@0") & Widely(33, 17, 2, "14@0") & Widely(31, 2, 2, "14@0") & Widely(105, 16, 2, "14@56") & Widely(103, 2, 2, "14@56"));
+  (* A size above the limit, though what is there is small. *)
+  A.Defaults(limits); limits.entryBytes := 4;
+  ASSERT((Zip.OpenWith(r, Wide(), limits) = A.Ok) & (Zip.Next(r, e) = A.TooLarge))
+END TestWide;
+
+(* A size that only ZIP64 can say, for deflated content that is small. *)
+PROCEDURE TestWideSize;
+VAR ones, common, packed, local, directory, name: BYTES; size: INTEGER;
+BEGIN
+  size := 1099511627776; ones := Num(0FFFFFFFFH, 4); packed := Deflate.Compress(Text10()); name := Text.Encode("a");
+  common := Num(45, 2) + Num(0, 2) + Num(8, 2) + Num(0, 4) + Num(CRC(Text10()), 4);
+  local := Text.Encode("PK\u{3}\u{4}") + common + ones + ones + Num(1, 2) + Num(20, 2) + name
+    + Num(1, 2) + Num(16, 2) + Num(size, 8) + Num(LEN(packed), 8) + packed;
+  directory := Text.Encode("PK\u{1}\u{2}") + Num(45, 2) + common + Num(LEN(packed), 4) + ones + Num(1, 2) + Num(12, 2)
+    + Num(0, 10) + Num(0, 4) + name + Num(1, 2) + Num(8, 2) + Num(size, 8);
+  ASSERT(Says(local + directory + Text.Encode("PK\u{5}\u{6}") + Num(0, 4) + Num(1, 2) + Num(1, 2)
+    + Num(LEN(directory), 4) + Num(LEN(local), 4) + Num(0, 2), "12@0"))
+END TestWideSize;
+
+PROCEDURE TestDescriptors;
+VAR none, name, five, sign, sums: BYTES; made: BYTES; good: STRING;
+
+  (* Leave out the three numbers of the local header. *)
+  PROCEDURE Later(after: BYTES; wanted: STRING): BOOLEAN;
+  BEGIN made := Made(8, 0, 3610A686H, 5, name, five, none, after, 0, 3)
+  RETURN Says(made, wanted) & Says(Patch(made, 14, 0, 12), wanted)
+  END Later;
+
+  (* The same with a ZIP64 field in the local header, whose sizes are 0 too. *)
+  PROCEDURE WideLater(after: BYTES; wanted: STRING): BOOLEAN;
+  VAR w, local: BYTES;
+  BEGIN
+    w := Patch(Wide(), 56 + 8, 8, 2); local := Patch(Patch(Patch(Part(w, 0, 56), 6, 8, 2), 14, 0, 4), 35, 0, 8);
+    local := Patch(local, 43, 0, 8); w := Patch(Patch(w, 179, 56 + LEN(after), 8), 195, 131 + LEN(after), 8)
+  RETURN Says(local + after + Part(w, 56, 173), wanted)
+  END WideLater;
+
+BEGIN
+  name := Text.Encode("a"); five := Text.Encode("hello"); sign := Text.Encode("PK\u{7}\u{8}");
+  sums := Num(3610A686H, 4) + Num(5, 4) + Num(5, 4); good := "0 101 a> 5; 1@-1";
+  ASSERT(Later(sums, good) & Later(sign + sums, good));
+  ASSERT(Later(none, "14@36") & Later(Part(sums, 0, 11), "14@36") & Later(sign + Num(1, 4) + Num(5, 4) + Num(5, 4), "14@36"));
+  ASSERT(Later(Num(3610A686H, 4) + Num(5, 4) + Num(6, 4), "14@36") & Later(sign + Num(3610A686H, 4) + Num(4, 4) + Num(5, 4), "14@36"));
+  (* Eight-byte sizes, which bsdtar writes without a ZIP64 field in the local header. *)
+  sums := Num(3610A686H, 4) + Num(5, 8) + Num(5, 8);
+  ASSERT(Later(sums, good) & Later(sign + sums, good) & Later(Part(sums, 0, 19), "14@36"));
+  ASSERT(Later(Patch(sums, 8, 1, 1), "14@36") & Later(sign + Patch(sums, 19, 128, 1), "14@36"));
+  (* With that field, as `zip -` writes, the sizes must have eight bytes. *)
+  ASSERT(WideLater(sign + sums, good) & WideLater(sums, good));
+  ASSERT(WideLater(sign + Num(3610A686H, 4) + Num(5, 4) + Num(5, 4), "14@56") & WideLater(none, "14@56"))
+END TestDescriptors;
+
+PROCEDURE TestDeflate;
+VAR none, name, packed, data, bomb: BYTES; crc: INTEGER; r: Zip.Reader; e: A.Entry; limits: A.Limits;
+BEGIN
+  name := Text.Encode("a"); data := Text10(); packed := Deflate.Compress(data); crc := CRC(data);
+  ASSERT(Says(Made(0, 8, crc, 60, name, packed, none, none, 0, 3), "0 101 a> 60; 1@-1"));
+  (* The declared size is a lie, one way and the other. *)
+  ASSERT(Says(Made(0, 8, crc, 59, name, packed, none, none, 0, 3), "14@0"));
+  ASSERT(Says(Made(0, 8, crc, 61, name, packed, none, none, 0, 3), "14@0"));
+  ASSERT(Says(Made(0, 8, crc, 0, name, packed, none, none, 0, 3), "14@0"));
+  ASSERT(Says(Made(0, 8, crc + 1, 60, name, packed, none, none, 0, 3), "14@0"));
+  ASSERT(Says(Made(0, 8, crc, 60, name, packed + Num(0, 1), none, none, 0, 3), "14@0"));
+  ASSERT(Says(Made(0, 8, crc, 60, name, Part(packed, 0, LEN(packed) - 1), none, none, 0, 3), "14@0"));
+  ASSERT(Says(Made(0, 8, 0, 0, name, none, none, none, 0, 3), "14@0"));
+  (* A small file that expands hugely. *)
+  data := Zeros(3000000); crc := CRC(data); packed := Deflate.Compress(data); ASSERT(LEN(packed) < 30000);
+  A.Defaults(limits); limits.entryBytes := 2999999;
+  bomb := Made(0, 8, crc, 3000000, name, packed, none, none, 0, 3);
+  ASSERT((Zip.OpenWith(r, bomb, limits) = A.Ok) & (Zip.Next(r, e) = A.TooLarge) & (LEN(e.content) = 0));
+  limits.entryBytes := 3000000; ASSERT((Zip.OpenWith(r, bomb, limits) = A.Ok) & (Zip.Next(r, e) = A.Ok));
+  (* It says it is small, and is stopped where it said it would end. *)
+  bomb := Made(0, 8, crc, 10, name, packed, none, none, 0, 3); ASSERT(Says(bomb, "14@0"));
+  (* It says it is huge and is small. It is refused for what it says, without the work. *)
+  limits.entryBytes := 60; data := Text10();
+  bomb := Made(0, 8, CRC(data), 3000000, name, Deflate.Compress(data), none, none, 0, 3);
+  ASSERT((Zip.OpenWith(r, bomb, limits) = A.Ok) & (Zip.Next(r, e) = A.TooLarge))
+END TestDeflate;
+
+PROCEDURE Limited(entries, entry, total: INTEGER): STRING;
+VAR w: Zip.Writer; r: Zip.Reader; e: A.Entry; limits: A.Limits; status, count: INTEGER;
+BEGIN
+  (* 60 bytes deflated, 4 bytes stored. The first header and its data take 47 bytes. *)
+  ASSERT((Zip.Add(w, "a", Text10()) = A.Ok) & (Zip.Add(w, "b", Text.Encode("defg")) = A.Ok));
+  limits.entries := entries; limits.entryBytes := entry; limits.totalBytes := total; count := 0;
+  status := Zip.OpenWith(r, Zip.Finish(w), limits);
+  IF status = A.Ok THEN status := Zip.Next(r, e) END;
+  WHILE status = A.Ok DO INC(count); status := Zip.Next(r, e) END
+RETURN Text.FromInt(count) + " " + Text.FromInt(status)
+END Limited;
+
+PROCEDURE TestLimits;
+BEGIN
+  ASSERT((Limited(2, 60, 64) = "2 1") & (Limited(1, 60, 64) = "0 12") & (Limited(2, 59, 64) = "0 12"));
+  ASSERT((Limited(2, 60, 63) = "1 12") & (Limited(2, 60, 59) = "0 12") & (Limited(2, 60, 60) = "1 12"));
+  ASSERT((Limited(-1, 60, 64) = "0 10") & (Limited(2, -1, 64) = "0 10") & (Limited(2, 60, -1) = "0 10"))
+END TestLimits;
+
+(* Two directory records. Both simple entries share their bytes, wholly or in part. *)
+PROCEDURE TestOverlap;
+VAR one, twice, inner, outer, none, end: BYTES;
+BEGIN
+  one := Simple();
+  end := Text.Encode("PK\u{5}\u{6}") + Num(0, 4) + Num(2, 2) + Num(2, 2) + Num(94, 4) + Num(36, 4) + Num(0, 2);
+  twice := Part(one, 0, 83) + Part(one, 36, 47) + end;
+  ASSERT(Says(twice, "14@0"));
+  (* An entry inside the content of another, whose headers are all in order. *)
+  inner := Part(one, 0, 36);
+  outer := Made(0, 0, CRC(inner), 36, Text.Encode("b"), inner, none, none, 0, 3);
+  ASSERT(Says(outer, "0 101 b> 36; 1@-1"));
+  end := Text.Encode("PK\u{5}\u{6}") + Num(0, 4) + Num(2, 2) + Num(2, 2) + Num(94, 4) + Num(67, 4) + Num(0, 2);
+  ASSERT(Says(Part(outer, 0, 67 + 47) + Patch(Part(one, 36, 47), 42, 31, 4) + end, "14@31"));
+  ASSERT(Says(Part(outer, 0, 67) + Patch(Part(one, 36, 47), 42, 31, 4) + Part(outer, 67, 47) + end, "14@0"));
+  (* Side by side, in either order, they are fine, and so is a gap between them. *)
+  outer := Part(one, 0, 36) + Text.Encode("gap") + Patch(Part(one, 0, 36), 30, 98, 1);
+  end := Text.Encode("PK\u{5}\u{6}") + Num(0, 4) + Num(2, 2) + Num(2, 2) + Num(94, 4) + Num(75, 4) + Num(0, 2);
+  inner := Patch(Patch(Part(one, 36, 47), 42, 39, 4), 46, 98, 1);
+  ASSERT(Says(outer + Part(one, 36, 47) + inner + end, "0 101 a> 5; 0 101 b> 5; 1@-1"));
+  ASSERT(Says(outer + inner + Part(one, 36, 47) + end, "0 101 b> 5; 0 101 a> 5; 1@-1"))
+END TestOverlap;
+
+PROCEDURE Named(name: BYTES; flags, attributes, host: INTEGER; wanted: STRING): BOOLEAN;
+VAR none: BYTES;
+RETURN Says(Made(flags, 0, 3610A686H, 5, name, Text.Encode("hello"), none, none, attributes, host), wanted)
+END Named;
+
+PROCEDURE TestNamesAndKinds;
+VAR latin: ARRAY 1 OF BYTE; none, utf8: BYTES;
+BEGIN
+  ASSERT(Named(Text.Encode("../a"), 0, 0, 3, "203 101 ../a> 5; 1@-1") & Named(Text.Encode("a\u{0}.txt"), 0, 0, 0, "204 101 a\u{0}.txt> 5; 1@-1"));
+  ASSERT(Named(Text.Encode("..\\a"), 0, 0, 0, "203 101 ..\\a> 5; 1@-1") & Named(none, 0, 0, 0, "201 101 > 5; 1@-1"));
+  utf8 := Text.Encode("\u{e9}"); latin[0] := 0E9H;
+  ASSERT(Named(utf8, 2048, 0, 0, "0 101 \u{e9}> 5; 1@-1") & Named(utf8, 0, 0, 3, "0 101 \u{e9}> 5; 1@-1") & Named(utf8, 0, 0, 19, "0 101 \u{e9}> 5; 1@-1"));
+  ASSERT(Named(utf8, 0, 0, 0, "205 101 > 5; 1@-1") & Named(BYTES(latin), 2048, 0, 3, "205 101 > 5; 1@-1") & Named(BYTES(latin), 0, 0, 3, "205 101 > 5; 1@-1"));
+  (* The Unix type is believed whatever the host: 120777, 020666 and 100755 octal. *)
+  ASSERT(Named(Text.Encode("a"), 0, 41471 * 65536, 3, "0 103 a>hello 0; 1@-1") & Named(Text.Encode("a"), 0, 41471 * 65536, 0, "0 103 a>hello 0; 1@-1"));
+  ASSERT(Named(Text.Encode("a"), 0, 8630 * 65536, 3, "14@0") & Named(Text.Encode("a"), 0, 33261 * 65536, 3, "0 101 a> 5; 1@-1"));
+  ASSERT(Named(Text.Encode("a/"), 0, 0, 3, "14@0") & Named(Text.Encode("a/"), 0, 33261 * 65536, 3, "14@0"));
+  ASSERT(Says(Made(0, 0, 0, 0, Text.Encode("a/"), none, none, none, 16, 0), "0 102 a/> 0; 1@-1"));
+  ASSERT(Says(Made(0, 0, 0, 0, Text.Encode("c"), none, none, none, 8630 * 65536, 3), "0 105 c> 0; 1@-1"));
+  (* A pipe, 010660 octal, is how zip marks what it read from one. *)
+  ASSERT(Named(Text.Encode("-"), 0, 4528 * 65536, 3, "0 101 -> 5; 1@-1"))
+END TestNamesAndKinds;
+
+PROCEDURE Time(extra: BYTES; date: INTEGER): INTEGER;
+VAR e: A.Entry; none, data: BYTES;
+BEGIN
+  data := Made(0, 0, 3610A686H, 5, Text.Encode("a"), Text.Encode("hello"), extra, none, 0, 3);
+  data := Patch(data, 36 + LEN(extra) + 14, date, 2);
+  ASSERT(Zip.Find(data, "a", e) = A.Ok)
+RETURN e.modified
+END Time;
+
+PROCEDURE TestExtra;
+VAR none: BYTES;
+BEGIN
+  (* 5A21H is 2025-01-01, 6000H is 12:00. The seconds were computed by another program. *)
+  ASSERT(Time(none, 5A21H) = 1735732800); ASSERT(Time(none, 0) = 0);
+  ASSERT((Time(none, 585DH) = 1709208000) & (Time(none, 5A5DH) = 0));         (* 29 February 2024 and 2025 *)
+  ASSERT(Time(Num(5455H, 2) + Num(5, 2) + Num(1, 1) + Num(1000000000, 4), 5A21H) = 1000000000);
+  ASSERT(Time(Num(5455H, 2) + Num(5, 2) + Num(1, 1) + Num(0FFFFFFFFH, 4), 5A21H) = -1);
+  ASSERT(Time(Num(5455H, 2) + Num(5, 2) + Num(2, 1) + Num(1000000000, 4), 5A21H) = 1735732800);
+  ASSERT(Time(Num(7777H, 2) + Num(1, 2) + Num(9, 1) + Num(0, 3), 5A21H) = 1735732800);
+  ASSERT(Says(Made(0, 0, 3610A686H, 5, Text.Encode("a"), Text.Encode("hello"), Num(7777H, 2) + Num(1, 2), none, 0, 3), "14@40"))
+END TestExtra;
+
+(* A program in front of the ZIP. The offsets have to count from the start of the file. *)
+PROCEDURE TestFront;
+VAR data: BYTES;
+BEGIN
+  data := Text.Encode("0123456789") + Simple(); ASSERT(Says(data, "14@93"));
+  ASSERT(Says(Patch(Patch(data, 88, 10, 4), 109, 46, 4), "0 101 a> 5; 1@-1"))
+END TestFront;
+
+PROCEDURE TestFind;
+VAR w, twins: Zip.Writer; e: A.Entry; data, none: BYTES; i, changed: INTEGER;
+BEGIN
+  e.name := "kept";
+  ASSERT((Zip.Add(w, "a", Text.Encode("one")) = A.Ok) & (Zip.Add(w, "b/c", Text.Encode("two")) = A.Ok));
+  data := Zip.Finish(w);
+  ASSERT((Zip.Find(data, "b", e) = A.Missing) & (Zip.Find(data, "B/C", e) = A.Missing) & (e.name = "kept"));
+  ASSERT((Zip.Find(Part(data, 0, 90), "a", e) = A.Truncated) & (e.name = "kept"));
+  ASSERT((Zip.Find(data, "b/c", e) = A.Ok) & (e.content = Text.Encode("two")));
+  (* Damage to another entry does not matter, to this one it does. *)
+  data := Patch(data, 31, 0, 1);
+  ASSERT((Zip.Find(data, "b/c", e) = A.Ok) & (Zip.Find(data, "a", e) = A.Corrupt) & (e.name = "b/c"));
+  (* Two entries with one name. The writer refuses that, so the second name is changed afterwards, in both headers. *)
+  ASSERT((Zip.Add(twins, "a", none) = A.Ok) & (Zip.Add(twins, "~", none) = A.Ok)); data := Zip.Finish(twins); changed := 0;
+  FOR i := 0 TO LEN(data) - 1 DO IF data[i] = 126 THEN data := Patch(data, i, 97, 1); INC(changed) END END; ASSERT(changed = 2);
+  ASSERT((Zip.Find(data, "a", e) = A.Several) & (e.name = "b/c"))
+END TestFind;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  TestWriter; TestHeaders; TestUnsupported; TestWide; TestWideSize; TestDescriptors; TestDeflate; TestLimits; TestOverlap;
+  TestNamesAndKinds; TestExtra; TestFront; TestFind
+RETURN 0 END main;
+END Main.

@@ -1,0 +1,32 @@
+(*! Do you unpack an archive and want to know what you have made already? This remembers it. To read an archive take Archive.Tar or
+    Archive.Zip, which judge its names by themselves. *)
+(** A set of paths, for a program that unpacks an archive and has to remember which files and folders it made.
+
+    The paths are kept in order, so nobody who chooses the names in an archive can make this slow. They are compared as they are written:
+    whether the system takes two of them for one name, only the system can say. *)
+MODULE Archive.Paths;
+IMPORT Index := Archive.Index, D := Archive.Data;
+
+(** A set of paths. A new one is empty and ready to use. It is a plain value: a copy goes on by itself, and nothing has to be closed. *)
+TYPE Set* = RECORD paths: Index.Set END;
+
+(** Whether this very path is in the set. *)
+PROCEDURE Has*(set: Set; path: STRING): BOOLEAN;
+VAR key, below, found: BYTES;
+BEGIN key := D.Encoded(path); Index.Neighbours(set.paths, key, below, found)
+RETURN (LEN(key) > 0) & (found = key)
+END Has;
+
+(** Put a path into the set. If it is in there already, or is empty, nothing happens. *)
+PROCEDURE Add*(VAR set: Set; path: STRING);
+BEGIN IF (path # "") & ~Has(set, path) THEN Index.Insert(set.paths, D.Encoded(path)) END
+END Add;
+
+(** The first path of the set behind `after`, in the order of the bytes of UTF-8. With "" it is the first of all. FALSE if there is none;
+    then `path` is unchanged. A folder comes before everything in it: `after` = "docs/" leads to the first path in docs. *)
+PROCEDURE Next*(set: Set; after: STRING; VAR path: STRING): BOOLEAN;
+VAR below, found: BYTES;
+BEGIN Index.Neighbours(set.paths, D.Encoded(after + "\u{0}"), below, found)
+RETURN (LEN(found) > 0) & D.Decode(found, path)
+END Next;
+END Archive.Paths.

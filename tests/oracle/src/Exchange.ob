@@ -1,0 +1,78 @@
+MODULE Exchange;
+(* The library and the archivers of the system read each other's archives, by archivers.sh. In a folder are seeded files and folders as the
+   library writes them, 0.tar, 0.zip, 1.tar and so on, and N.FORMAT, the same made again by bsdtar, zip and ditto from what they or unzip
+   unpacked. The library and Second read those.
+   Names, contents, kinds, times of files and the mark of an executable must have survived. *)
+IMPORT A := Archive, S := Second, K := Maker, L := Library, F := IO.Files, IO, M := Bytes.Managed, Text;
+
+CONST Count = 24;
+
+VAR made, got, second: S.List; problem: ARRAY S.Most OF INTEGER;
+
+(* bsdtar on macOS unpacks an accent as a character of its own: put it back in its letter. *)
+PROCEDURE Composed(name: BYTES): BYTES;
+VAR b: ARRAY 1100 OF BYTE; i, n: INTEGER; value: BYTES;
+BEGIN
+  i := 0; n := 0;
+  WHILE i < LEN(name) DO
+    IF (name[i] = 0CCH) & (name[i + 1] = 81H) & (b[n - 1] = ORD("e")) THEN b[n - 1] := 0C3H; b[n] := 0A9H; INC(i, 2) ELSE b[n] := name[i]; INC(i) END; INC(n)
+  END;
+  ASSERT(M.Freeze(b, n, value) = M.Ok)
+RETURN value
+END Composed;
+
+(* The entries of an archive made from a folder: folders on the way to a file may be there too. *)
+PROCEDURE Check(tar: BOOLEAN; data: BYTES);
+VAR i, k, files: INTEGER; name: BYTES; want: S.Entry; there: BOOLEAN; plain: S.Entry;
+BEGIN
+  ASSERT(L.Read(tar, data, got, problem) = A.Done); ASSERT(S.Read(tar, data, second)); ASSERT(S.SameList(got, second)); files := 0;
+  FOR k := 0 TO got.n - 1 DO ASSERT((got.at[k].kind = S.File) OR (got.at[k].kind = S.Folder)); INC(files, ORD(got.at[k].kind = S.File)) END;
+  FOR i := 0 TO made.n - 1 DO
+    want := made.at[i]; name := want.name; IF want.kind = S.Folder THEN name := name + Text.Encode("/") ELSE DEC(files) END; there := FALSE;
+    FOR k := 0 TO got.n - 1 DO
+      plain := got.at[k]; plain.name := Composed(plain.name);
+      IF (plain.name = name) OR (plain.name = Text.Encode("./") + name) THEN
+        there := TRUE; ASSERT(plain.kind = want.kind);
+        IF want.kind = S.File THEN ASSERT(plain.content = want.content); ASSERT(plain.executable = want.executable); ASSERT(plain.modified = want.modified) END
+      END
+    END;
+    ASSERT(there)
+  END;
+  ASSERT(files = 0)
+END Check;
+
+(* Seeded entries that all of them can hold: bsdtar and zip refuse an empty archive, ustar holds names up to 100 bytes, and ZIP counts time
+   in twos from 1980 on. *)
+PROCEDURE Make(i: INTEGER);
+VAR k: INTEGER;
+BEGIN
+  REPEAT K.Files(made, 90 + 300 * (i MOD 2)) UNTIL made.n > 0;
+  FOR k := 0 TO made.n - 1 DO
+    IF made.at[k].modified = 0 THEN made.at[k].modified := 1000000000 END; DEC(made.at[k].modified, made.at[k].modified MOD 2);
+    made.at[k].modified := 315532800 + 86400 + made.at[k].modified MOD 1800000000
+  END
+END Make;
+
+PROCEDURE WriteAll*(folder: STRING);
+VAR path: STRING; i: INTEGER; report: F.Report;
+BEGIN
+  K.Seed(20261227);
+  FOR i := 0 TO Count - 1 DO
+    Make(i); path := folder + "/" + Text.FromInt(i) + ".";
+    ASSERT(F.Replace(path + "tar", L.Write(TRUE, made), report) = IO.Ok); ASSERT(F.Replace(path + "zip", L.Write(FALSE, made), report) = IO.Ok)
+  END
+END WriteAll;
+
+PROCEDURE ReadAll*(folder: STRING);
+VAR path, what: STRING; i, format: INTEGER; report: F.Report; data: BYTES;
+BEGIN
+  K.Seed(20261227);
+  FOR i := 0 TO Count - 1 DO
+    Make(i); path := folder + "/" + Text.FromInt(i) + ".";
+    FOR format := 0 TO 5 DO
+      CASE format OF 0: what := "pax" | 1: what := "gnutar" | 2: what := "bsdzip" | 3: what := "infozip" | 4: what := "ditto" | 5: what := "ustar" END;
+      IF (format < 5) OR ~ODD(i) THEN ASSERT(F.ReadAll(path + what, 10000000, data, report) = IO.Ok); Check((format < 2) OR (format = 5), data) END
+    END
+  END
+END ReadAll;
+END Exchange.

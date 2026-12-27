@@ -1,0 +1,474 @@
+MODULE Maker;
+(* Seeded archives in every form that POSIX, the GNU tar manual and APPNOTE allow for the entries this
+   library reads, and what is in them. Written from those documents; shares nothing with the library. *)
+IMPORT S := Second, P := Packed, T := Twister, M := Bytes.Managed, Text;
+
+CONST Block = 512; Wide = 0FFFFFFFFH; Wide16 = 0FFFFH; Letters = "abcXYZ019-_ +"; Octal11 = 8589934592;
+  Old = 0; Ustar = 1; GNU = 2; Exact = 3;             (* forms of a TAR header; Exact is the one that the library writes *)
+
+VAR
+  rnd: T.State; text, plain, packed, record: P.Buffer;
+  literals, distances: P.Code;
+
+PROCEDURE Seed*(seed: INTEGER);
+BEGIN T.Seed(rnd, seed)
+END Seed;
+
+PROCEDURE Pick*(count: INTEGER): INTEGER;
+BEGIN RETURN T.Range(rnd, 0, count)
+END Pick;
+
+(* From low to high - 1, for up to 34 bits. *)
+PROCEDURE Between(low, high: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN REPEAT x := T.Bits(rnd, 32) * 4 + T.Bits(rnd, 2) UNTIL x < high - low
+RETURN low + x
+END Between;
+
+(* TRUE once in so many times. *)
+PROCEDURE Once(count: INTEGER): BOOLEAN;
+BEGIN RETURN Pick(count) = 0
+END Once;
+
+PROCEDURE Freeze*(b: P.Buffer): BYTES;
+VAR value: BYTES;
+BEGIN ASSERT(M.Freeze(b.at, b.n, value) = M.Ok)
+RETURN value
+END Freeze;
+
+PROCEDURE Say(VAR b: P.Buffer; s: STRING);
+VAR i: INTEGER; raw: BYTES;
+BEGIN raw := Text.Encode(s); FOR i := 0 TO LEN(raw) - 1 DO P.PutBytes(b, raw[i], 1) END
+END Say;
+
+PROCEDURE Put(VAR b: P.Buffer; value: BYTES);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(value) - 1 DO P.PutBytes(b, value[i], 1) END
+END Put;
+
+PROCEDURE Zeros(VAR b: P.Buffer; count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO count DO P.PutBytes(b, 0, 1) END
+END Zeros;
+
+PROCEDURE Noise(VAR b: P.Buffer; count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO count DO P.PutBytes(b, Pick(256), 1) END
+END Noise;
+
+(* ---- entries ---- *)
+
+(* A safe name of at most so many bytes, unlike the others: each part ends with the number i and q. *)
+PROCEDURE Name(i, longest: INTEGER; wide: BOOLEAN): BYTES;
+VAR parts, part, k, count: INTEGER;
+BEGIN
+  REPEAT
+    P.Clear(text); CASE Pick(5) OF 0, 1: parts := 1 | 2: parts := 2 | 3: parts := 3 | 4: parts := 6 END;
+    FOR part := 1 TO parts DO
+      IF part > 1 THEN Say(text, "/") END; CASE Pick(4) OF 0: count := 1 | 1: count := 5 | 2: count := 20 | 3: count := 60 END;
+      FOR k := 1 TO count DO
+        IF wide & Once(6) THEN CASE Pick(3) OF 0: Say(text, "\u{e9}") | 1: Say(text, "\u{4e16}") | 2: Say(text, "\u{1f600}") END
+        ELSE Say(text, STR(Letters[Pick(LEN(Letters))]))
+        END
+      END;
+      Say(text, Text.FromInt(i) + "q")
+    END
+  UNTIL text.n <= longest
+RETURN Freeze(text)
+END Name;
+
+PROCEDURE Slashed(name: BYTES): BYTES;
+BEGIN RETURN name + Text.Encode("/")
+END Slashed;
+
+PROCEDURE Content(): BYTES;
+CONST Usual = "etaoin shrdlu\n";
+VAR n, kind, i: INTEGER;
+BEGIN
+  P.Clear(plain); kind := Pick(3);
+  CASE Pick(7) OF 0: n := 0 | 1: n := 1 | 2: n := Pick(600) | 3: n := 511 | 4: n := 512 | 5: n := 513 | 6: n := Pick(40000) END;
+  FOR i := 1 TO n DO
+    CASE kind OF 0: P.PutBytes(plain, Pick(256), 1) | 1: P.PutBytes(plain, 0, 1) | 2: P.PutBytes(plain, ORD(Usual[Pick(LEN(Usual))]), 1) END
+  END
+RETURN Freeze(plain)
+END Content;
+
+PROCEDURE Target(): BYTES;
+VAR i: INTEGER;
+BEGIN
+  P.Clear(text);
+  CASE Pick(4) OF 0: Say(text, "x") | 3: Say(text, "../z") | 1: FOR i := 1 TO 50 DO Say(text, "../") END; Say(text, "y") | 2: Say(text, "\u{e9}") END
+RETURN Freeze(text)
+END Target;
+
+(* Files and folders that every format holds as they are, for the library to write. Folders have no slash. *)
+PROCEDURE Files*(VAR list: S.List; longest: INTEGER);
+VAR i: INTEGER; e: S.Entry; none: S.Entry;
+BEGIN
+  list.n := Pick(6);
+  FOR i := 0 TO list.n - 1 DO
+    e := none; e.name := Name(i, longest, TRUE); IF Once(5) THEN e.kind := S.Folder ELSE e.content := Content(); e.executable := Once(3) END;
+    IF ~Once(3) THEN e.modified := Between(315532800, 100000000H) END;
+    list.at[i] := e
+  END
+END Files;
+
+(* ---- TAR ---- *)
+
+(* Where a name can be cut in a prefix and a rest: the first or another place. -1 if there is none. *)
+PROCEDURE Cut(name: BYTES; first: BOOLEAN): INTEGER;
+VAR i, cut: INTEGER;
+BEGIN
+  cut := -1;
+  FOR i := 1 TO LEN(name) - 2 DO
+    IF (name[i] = 47) & (i <= 155) & (LEN(name) - i - 1 <= 100) & ((cut < 0) OR ~first & Once(2)) THEN cut := i END
+  END
+RETURN cut
+END Cut;
+
+PROCEDURE Set(VAR b: P.Buffer; at: INTEGER; value: BYTES; from, count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO b.at[at + i] := value[from + i] END
+END Set;
+
+(* Digits and a NUL, or in some of the other ways that programs write a number. *)
+PROCEDURE Number(VAR b: P.Buffer; at, width, value: INTEGER; exact: BOOLEAN);
+VAR i, digits, way: INTEGER;
+BEGIN
+  way := 0; IF ~exact THEN way := Pick(4) END;
+  IF (value < 0) OR (value >= LSL(1, 3 * (width - 1))) THEN
+    FOR i := width - 1 TO 1 BY -1 DO b.at[at + i] := value MOD 256; value := value DIV 256 END;      (* base 256 *)
+    IF value < 0 THEN b.at[at] := 255 ELSE b.at[at] := 128 END
+  ELSE
+    digits := width - 1; b.at[at + digits] := 0;
+    IF way = 1 THEN b.at[at + digits] := 32 ELSIF (way = 2) & (value < LSL(1, 3 * (width - 2))) THEN DEC(digits); b.at[at + digits] := 32 END;
+    FOR i := digits - 1 TO 0 BY -1 DO
+      IF (way = 3) & (value = 0) & (i < digits - 1) THEN b.at[at + i] := 32 ELSE b.at[at + i] := 48 + value MOD 8; value := value DIV 8 END
+    END
+  END
+END Number;
+
+(* The checksum of the header at `at`: six digits, a NUL and a blank. Old programs added signed bytes. *)
+PROCEDURE Sum(VAR b: P.Buffer; at: INTEGER; signed: BOOLEAN);
+VAR i, sum: INTEGER;
+BEGIN
+  FOR i := at + 148 TO at + 155 DO b.at[i] := 32 END; sum := 0;
+  FOR i := at TO at + Block - 1 DO INC(sum, b.at[i]); IF signed & (b.at[i] > 127) THEN DEC(sum, 256) END END;
+  FOR i := at + 153 TO at + 148 BY -1 DO b.at[i] := 48 + sum MOD 8; sum := sum DIV 8 END; b.at[at + 154] := 0
+END Sum;
+
+PROCEDURE Header(VAR b: P.Buffer; form, type, mode, size, time: INTEGER; name, link: BYTES);
+VAR at, cut, k: INTEGER; exact: BOOLEAN;
+BEGIN
+  at := b.n; Zeros(b, Block); exact := form = Exact; cut := -1;
+  IF ((form = Ustar) OR exact) & ((LEN(name) > 100) OR ~exact & Once(3)) THEN cut := Cut(name, exact) END;
+  IF cut > 0 THEN Set(b, at + 345, name, 0, cut); Set(b, at, name, cut + 1, LEN(name) - cut - 1)
+  ELSE k := LEN(name); IF k > 100 THEN k := 100 END; Set(b, at, name, 0, k)
+  END;
+  k := LEN(link); IF k > 100 THEN k := 100 END; Set(b, at + 157, link, 0, k);
+  Number(b, at + 100, 8, mode, exact); Number(b, at + 124, 12, size, exact); Number(b, at + 136, 12, time, exact); b.at[at + 156] := type;
+  IF exact THEN Number(b, at + 108, 8, 0, TRUE); Number(b, at + 116, 8, 0, TRUE)
+  ELSE Number(b, at + 108, 8, Pick(2000000), FALSE); Number(b, at + 116, 8, Pick(70000), FALSE)
+  END;
+  IF (form = Ustar) OR exact THEN Set(b, at + 257, Text.Encode("ustar\0"), 0, 6); Set(b, at + 263, Text.Encode("00"), 0, 2)
+  ELSIF form = GNU THEN Set(b, at + 257, Text.Encode("ustar  "), 0, 7); IF Once(3) THEN Number(b, at + 345, 12, Pick(1000000), FALSE) END
+  END;
+  IF ~exact & (form # Old) & Once(2) THEN Set(b, at + 265, Text.Encode("root"), 0, 4); Number(b, at + 329, 8, Pick(8), FALSE); Number(b, at + 337, 8, 0, FALSE) END;
+  Sum(b, at, ~exact & Once(5))
+END Header;
+
+PROCEDURE Filled(VAR b: P.Buffer; content: BYTES);
+BEGIN Put(b, content); Zeros(b, (-LEN(content)) MOD Block)
+END Filled;
+
+(* "length key=value" and a line end, in the buffer `record`. The length counts its own digits. *)
+PROCEDURE Record(key: STRING; value: BYTES);
+VAR size, all: INTEGER;
+BEGIN
+  size := LEN(key) + LEN(value) + 3; all := size; WHILE all # size + LEN(Text.FromInt(all)) DO INC(all) END;
+  Say(record, Text.FromInt(all) + " " + key + "="); Put(record, value); Say(record, "\n")
+END Record;
+
+(* Seconds, with a fraction or without. time is the number below. *)
+PROCEDURE Decimal(time: INTEGER): BYTES;
+VAR s: STRING;
+BEGIN
+  s := Text.FromInt(time); CASE Pick(4) OF 0: s := s + ".0" | 1: IF time < 0 THEN s := "-" + Text.FromInt(-(time + 1)) + ".75" ELSE s := s + ".25" END | 2, 3: END
+RETURN Text.Encode(s)
+END Decimal;
+
+PROCEDURE TarEntry(VAR b: P.Buffer; VAR e: S.Entry; i: INTEGER; VAR list: S.List);
+VAR form, type, mode, size, time, short, k: INTEGER; pax, needed, name: BOOLEAN; none, head: BYTES;
+BEGIN
+  e.name := Name(i, 1000, TRUE); CASE Pick(4) OF 0: mode := 420 | 1: mode := 493 | 2: mode := 384 | 3: mode := 2505 END; e.executable := ODD(mode DIV 64);
+  CASE Pick(6) OF 0: e.modified := 0 | 1: e.modified := 1 | 2, 3: e.modified := Between(0, Octal11) | 4: e.modified := 2 * Octal11 + Pick(3) | 5: e.modified := -1 - Pick(100000) END;
+  IF Once(2) THEN e.kind := Pick(5) END;
+  CASE e.kind OF
+    S.File: e.content := Content(); type := 48; IF Once(4) THEN type := 55 * Pick(2) END
+  | S.Folder: type := 53; IF Once(4) THEN type := 0 END; IF (type = 0) OR ~Once(4) THEN e.name := Slashed(e.name) END
+  | S.SymLink: type := 50; e.target := Target()
+  | S.HardLink: type := 49; IF (i = 0) OR Once(4) THEN e.target := Target() ELSE e.target := list.at[Pick(i)].name END  (* mostly an entry before *)
+  | S.Special: type := 51 + Pick(3); IF type = 53 THEN type := 54 END
+  END;
+  form := Pick(3); pax := Once(3); short := LEN(e.name); size := LEN(e.content); time := e.modified;
+  needed := (short > 100) OR (LEN(e.target) > 100) OR (time < 0) OR (time >= Octal11);
+  IF needed & ~pax THEN form := GNU ELSIF pax THEN form := Ustar ELSIF (form = Old) & (type > 53) THEN form := Ustar END;
+  IF (form # GNU) & ~pax & (short > 100) THEN form := GNU END;
+  name := (short <= 100) OR (form = Ustar) & (Cut(e.name, TRUE) > 0);
+  IF Once(8) THEN P.Clear(record); Record("comment", Text.Encode("for all that follow")); Header(b, Ustar, ORD("g"), 420, record.n, 0, Text.Encode("g"), none); Filled(b, Freeze(record)) END;
+  IF pax THEN
+    P.Clear(record); IF Once(2) THEN Record("atime", Decimal(Pick(1000000))) END;
+    head := e.name; IF ~name THEN head := Text.Encode("path is in the record") END;
+    IF ~name OR Once(2) THEN Record("path", e.name); IF Once(2) THEN head := Text.Encode("path is in the record") END END;
+    IF (LEN(e.target) > 100) OR (LEN(e.target) > 0) & Once(2) THEN Record("linkpath", e.target) END;
+    IF (time < 0) OR (time >= Octal11) OR Once(2) THEN Record("mtime", Decimal(time)); time := Pick(1000) END;
+    IF (e.kind = S.File) & Once(3) THEN Record("size", Text.Encode(Text.FromInt(size))); IF Once(2) THEN size := 0 END END;
+    IF Once(3) THEN Record("SCHILY.xattr.user", Text.Encode("a=b\n")) END;
+    IF record.n = 0 THEN Record("uid", Text.Encode("501")) END;
+    Header(b, Ustar, ORD("x"), 420, record.n, 0, Text.Encode("././@PaxHeader"), none); Filled(b, Freeze(record));
+    Header(b, Ustar, type, mode, size, time, head, e.target)
+  ELSE
+    FOR k := 0 TO 1 DO
+      IF (form = GNU) & (k = 1) & ((LEN(e.target) > 100) OR (LEN(e.target) > 0) & Once(6)) THEN
+        Header(b, GNU, ORD("K"), 0, LEN(e.target) + 1, 0, Text.Encode("././@LongLink"), none); Filled(b, e.target + Text.Encode("\0"))
+      ELSIF (form = GNU) & (k = 0) & (~name OR Once(6)) THEN
+        Header(b, GNU, ORD("L"), 0, short + 1, 0, Text.Encode("././@LongLink"), none); Filled(b, e.name + Text.Encode("\0"))
+      END
+    END;
+    Header(b, form, type, mode, size, time, e.name, e.target)
+  END;
+  Filled(b, e.content)
+END TarEntry;
+
+(* ---- ZIP ---- *)
+
+(* A time after 1980 as the two numbers of DOS. *)
+PROCEDURE ToDos(seconds: INTEGER; VAR date, time: INTEGER);
+VAR days, year, month, n: INTEGER;
+BEGIN
+  days := seconds DIV 86400; seconds := seconds MOD 86400; year := 2107;
+  WHILE S.FromDate(year, 1, 1, 0, 0, 0) DIV 86400 > days DO DEC(year) END; month := 12;
+  WHILE S.FromDate(year, month, 1, 0, 0, 0) DIV 86400 > days DO DEC(month) END; n := days - S.FromDate(year, month, 1, 0, 0, 0) DIV 86400 + 1;
+  date := (year - 1980) * 512 + month * 32 + n; time := seconds DIV 3600 * 2048 + seconds DIV 60 MOD 60 * 32 + seconds MOD 60 DIV 2
+END ToDos;
+
+(* DEFLATE data: one stored block, or the fixed code with runs of one byte as copies. *)
+PROCEDURE Deflate(content: BYTES);
+VAR i, k, n: INTEGER;
+BEGIN
+  P.Clear(packed); n := LEN(content);
+  IF Once(5) THEN P.Put(packed, 1, 3); P.PutBytes(packed, n, 2); P.PutBytes(packed, 65535 - n, 2); Put(packed, content)
+  ELSE
+    P.Put(packed, 1, 1); P.Put(packed, 1, 2); i := 0;
+    WHILE i < n DO
+      k := 0; IF i > 0 THEN WHILE (i + k < n) & (k < 10) & (content[i + k] = content[i - 1]) DO INC(k) END END;
+      IF k >= 3 THEN P.PutSymbol(packed, literals, 254 + k); P.PutSymbol(packed, distances, 0); INC(i, k)      (* 257 to 264 are lengths 3 to 10 *)
+      ELSE P.PutSymbol(packed, literals, content[i]); INC(i)
+      END
+    END;
+    P.PutSymbol(packed, literals, 256)
+  END
+END Deflate;
+
+(* One entry in b, and its directory record in the buffer `record`. *)
+PROCEDURE ZipEntry(VAR b: P.Buffer; VAR e: S.Entry; i: INTEGER);
+VAR
+  local, host, flags, method, version, date, time, mode, crc, size, count, k, disk: INTEGER; content: BYTES;
+  later, wide, stamp, known: BOOLEAN; big: ARRAY 4 OF BOOLEAN;
+
+  PROCEDURE Common(crc, count, size, extra: INTEGER; VAR b: P.Buffer);
+  BEGIN
+    P.PutBytes(b, version, 2); P.PutBytes(b, flags, 2); P.PutBytes(b, method, 2); P.PutBytes(b, time, 2); P.PutBytes(b, date, 2);
+    P.PutBytes(b, crc, 4); P.PutBytes(b, count, 4); P.PutBytes(b, size, 4); P.PutBytes(b, LEN(e.name), 2); P.PutBytes(b, extra, 2)
+  END Common;
+
+  PROCEDURE Stamp(VAR b: P.Buffer);
+  BEGIN P.PutBytes(b, 5455H, 2); P.PutBytes(b, 5, 2); P.PutBytes(b, 1, 1); P.PutBytes(b, e.modified MOD 100000000H, 4)
+  END Stamp;
+
+BEGIN
+  e.name := Name(i, 1000, TRUE); CASE Pick(4) OF 0, 1: host := 3 | 2: host := 19 | 3: host := 0 END; mode := 0;
+  CASE Pick(10) OF
+    0: e.kind := S.Folder; e.name := Slashed(e.name); IF Once(2) THEN mode := 16877 END
+  | 1: e.kind := S.SymLink; mode := 41471; e.target := Target() | 2: e.kind := S.Special; mode := 8612
+  | 3: mode := 4480; e.content := Content() | 4, 5: e.content := Content()
+  | 6, 7: mode := 33188; e.content := Content() | 8, 9: mode := 33261; e.content := Content()
+  END;
+  e.executable := ODD(mode DIV 64); content := e.content; IF e.kind = S.SymLink THEN content := e.target END; size := LEN(content);
+  P.Clear(plain); Put(plain, content); crc := P.CRC(plain, 0, size);
+  method := 8 * Pick(2); IF method = 8 THEN Deflate(content) ELSE P.Clear(packed); Put(packed, content) END; count := packed.n;
+  k := Between(157766400, 2177409600) * 2; ToDos(k, date, time); e.modified := k; IF Once(12) THEN date := Pick(32); e.modified := 0 END;
+  stamp := Once(4); IF stamp THEN e.modified := Between(-80000000H, 80000000H) END;
+  later := Once(3); wide := Once(4); known := Once(3);
+  flags := 0; k := 0; WHILE (k < LEN(e.name)) & (e.name[k] < 128) DO INC(k) END;
+  IF (k < LEN(e.name)) & (host = 0) OR Once(3) THEN flags := 2048 END; IF later THEN INC(flags, 8) END; IF (method = 8) & Once(3) THEN INC(flags, 2) END;
+  IF Once(8) THEN Noise(b, Pick(30)) END;                       (* bytes that no header mentions *)
+  local := b.n; P.PutBytes(b, 04034B50H, 4); version := 20; IF wide THEN version := 45 END;
+  IF later & ~known THEN
+    IF wide THEN Common(0, Wide, Wide, 20 + 9 * ORD(stamp), b) ELSE Common(0, 0, 0, 9 * ORD(stamp), b) END
+  ELSIF wide THEN Common(crc, Wide, Wide, 20 + 9 * ORD(stamp), b)
+  ELSE Common(crc, count, size, 9 * ORD(stamp), b)
+  END;
+  Put(b, e.name); IF stamp THEN Stamp(b) END;
+  IF wide THEN
+    P.PutBytes(b, 1, 2); P.PutBytes(b, 16, 2);
+    IF later & ~known THEN Zeros(b, 16) ELSE P.PutBytes(b, size, 4); Zeros(b, 4); P.PutBytes(b, count, 4); Zeros(b, 4) END
+  END;
+  Put(b, Freeze(packed));
+  IF later THEN
+    IF ~Once(3) THEN P.PutBytes(b, 08074B50H, 4) END; P.PutBytes(b, crc, 4); k := 4; IF wide OR Once(4) THEN k := 8 END;
+    P.PutBytes(b, count, 4); Zeros(b, k - 4); P.PutBytes(b, size, 4); Zeros(b, k - 4)
+  END;
+  (* The directory record. A number that is all ones is in the ZIP64 field, in this order. *)
+  k := 0; FOR i := 0 TO 3 DO big[i] := Once(4) & Once(2); IF big[i] THEN INC(k, 8); IF i = 3 THEN DEC(k, 4) END END END;
+  P.Clear(record); P.PutBytes(record, 02014B50H, 4); P.PutBytes(record, version, 1); P.PutBytes(record, host, 1);
+  i := 9 * ORD(stamp); IF k > 0 THEN INC(i, 4 + k) END; disk := 0; IF big[3] THEN disk := Wide16 END;
+  IF big[0] & big[1] THEN Common(crc, Wide, Wide, i, record) ELSIF big[0] THEN Common(crc, count, Wide, i, record)
+  ELSIF big[1] THEN Common(crc, Wide, size, i, record) ELSE Common(crc, count, size, i, record)
+  END;
+  i := 0; IF Once(3) THEN i := 9 END; P.PutBytes(record, i, 2); P.PutBytes(record, disk, 2); P.PutBytes(record, Pick(2), 2);
+  P.PutBytes(record, 16 * ORD(e.kind = S.Folder), 2); P.PutBytes(record, mode, 2); IF big[2] THEN P.PutBytes(record, Wide, 4) ELSE P.PutBytes(record, local, 4) END;
+  Put(record, e.name);
+  IF k > 0 THEN
+    P.PutBytes(record, 1, 2); P.PutBytes(record, k, 2); IF big[0] THEN P.PutBytes(record, size, 4); Zeros(record, 4) END;
+    IF big[1] THEN P.PutBytes(record, count, 4); Zeros(record, 4) END; IF big[2] THEN P.PutBytes(record, local, 4); Zeros(record, 4) END;
+    IF big[3] THEN Zeros(record, 4) END
+  END;
+  IF stamp THEN Stamp(record) END; Noise(record, i)
+END ZipEntry;
+
+(* The directory, and the end records with ZIP64 or without. *)
+PROCEDURE ZipEnd(VAR b: P.Buffer; n: INTEGER; directory: ARRAY OF BYTES; wide: BOOLEAN; comment: INTEGER);
+VAR start, size, stop, i: INTEGER;
+
+  PROCEDURE Either(value, count: INTEGER);
+  BEGIN IF wide & Once(2) THEN value := LSL(1, 8 * count) - 1 END; P.PutBytes(b, value, count)
+  END Either;
+
+BEGIN
+  start := b.n; FOR i := 0 TO n - 1 DO Put(b, directory[i]) END; size := b.n - start; stop := b.n;
+  IF wide THEN
+    P.PutBytes(b, 06064B50H, 4); P.PutBytes(b, 44, 4); Zeros(b, 4); P.PutBytes(b, 45, 2); P.PutBytes(b, 45, 2); Zeros(b, 8);
+    P.PutBytes(b, n, 4); Zeros(b, 4); P.PutBytes(b, n, 4); Zeros(b, 4); P.PutBytes(b, size, 4); Zeros(b, 4); P.PutBytes(b, start, 4); Zeros(b, 4);
+    P.PutBytes(b, 07064B50H, 4); Zeros(b, 4); P.PutBytes(b, stop, 4); Zeros(b, 4); P.PutBytes(b, 1, 4)
+  END;
+  P.PutBytes(b, 06054B50H, 4); Either(0, 2); Either(0, 2); Either(n, 2); Either(n, 2); Either(size, 4); Either(start, 4); P.PutBytes(b, comment, 2); Noise(b, comment)
+END ZipEnd;
+
+(* ---- archives ---- *)
+
+(* A seeded archive, and what is in it. *)
+PROCEDURE Make*(tar: BOOLEAN; VAR b: P.Buffer; VAR list: S.List);
+VAR i, k: INTEGER; e: S.Entry; none: S.Entry; directory: ARRAY 6 OF BYTES; held: BYTES;
+BEGIN
+  P.Clear(b); list.n := Pick(6); IF ~tar & Once(8) THEN Say(b, "a program in front") END;
+  FOR i := 0 TO list.n - 1 DO e := none; IF tar THEN TarEntry(b, e, i, list) ELSE ZipEntry(b, e, i); directory[i] := Freeze(record) END; list.at[i] := e END;
+  IF tar THEN Zeros(b, (2 + Pick(20)) * Block)
+  ELSE
+    IF Once(4) THEN                                     (* the directory in another order than the data *)
+      FOR i := list.n - 1 TO 1 BY -1 DO
+        k := Pick(i + 1); e := list.at[i]; list.at[i] := list.at[k]; list.at[k] := e; held := directory[i]; directory[i] := directory[k]; directory[k] := held
+      END
+    END;
+    ZipEnd(b, list.n, directory, Once(3), 30 * Pick(2)); IF Once(6) THEN Zeros(b, Pick(600)) END
+  END
+END Make;
+
+(* The TAR archive that the library must write for these files and folders, byte for byte: ustar, with a pax
+   record for a name that is not ASCII or does not fit. *)
+PROCEDURE Exactly*(list: S.List; VAR b: P.Buffer);
+VAR i, k, mode, type: INTEGER; name, none: BYTES;
+BEGIN
+  P.Clear(b);
+  FOR i := 0 TO list.n - 1 DO
+    name := list.at[i].name; type := 48; mode := 420; IF list.at[i].executable THEN mode := 493 END;
+    IF list.at[i].kind = S.Folder THEN name := Slashed(name); type := 53; mode := 493 END;
+    k := 0; WHILE (k < LEN(name)) & (name[k] < 128) DO INC(k) END;
+    IF (k < LEN(name)) OR (k > 100) & (Cut(name, TRUE) < 0) THEN
+      P.Clear(record); Record("path", name); Header(b, Exact, ORD("x"), 420, record.n, 0, Text.Encode("././@PaxHeader"), none); Filled(b, Freeze(record))
+    END;
+    Header(b, Exact, type, mode, LEN(list.at[i].content), list.at[i].modified, name, none); Filled(b, list.at[i].content)
+  END;
+  Zeros(b, 2 * Block)
+END Exactly;
+
+(* The same for ZIP, with every file stored: right when no content becomes smaller by compression. *)
+PROCEDURE Stored*(list: S.List; VAR b: P.Buffer);
+VAR i, date, time, mode, local: INTEGER; name: BYTES; directory: ARRAY 6 OF BYTES; folder: BOOLEAN;
+
+  PROCEDURE Common(VAR b: P.Buffer; content: BYTES);
+  BEGIN
+    P.PutBytes(b, 10 + 10 * ORD(folder), 2); Zeros(b, 4); P.PutBytes(b, time, 2); P.PutBytes(b, date, 2); P.Clear(plain); Put(plain, content);
+    P.PutBytes(b, P.CRC(plain, 0, plain.n), 4); P.PutBytes(b, plain.n, 4); P.PutBytes(b, plain.n, 4); P.PutBytes(b, LEN(name), 2); Zeros(b, 2)
+  END Common;
+
+BEGIN
+  P.Clear(b);
+  FOR i := 0 TO list.n - 1 DO
+    name := list.at[i].name; folder := list.at[i].kind = S.Folder; mode := 33188; IF list.at[i].executable THEN mode := 33261 END;
+    IF folder THEN name := Slashed(name); mode := 16877 END;
+    IF list.at[i].modified < 315532800 THEN date := 33; time := 0 ELSE ToDos(list.at[i].modified, date, time) END; local := b.n;
+    P.Clear(record); P.PutBytes(record, 02014B50H, 4); P.PutBytes(record, 3 * 256 + 20, 2); Common(record, list.at[i].content);
+    Zeros(record, 6); P.PutBytes(record, 16 * ORD(folder), 2); P.PutBytes(record, mode, 2); P.PutBytes(record, local, 4); Put(record, name);
+    directory[i] := Freeze(record);
+    P.PutBytes(b, 04034B50H, 4); Common(b, list.at[i].content); Put(b, name); Put(b, list.at[i].content)
+  END;
+  ZipEnd(b, list.n, directory, FALSE, 0)
+END Stored;
+
+(* ---- damage ---- *)
+
+PROCEDURE Cutout(VAR b: P.Buffer; at, count: INTEGER);
+VAR i: INTEGER;
+BEGIN IF count > b.n - at THEN count := b.n - at END; FOR i := at TO b.n - count - 1 DO b.at[i] := b.at[i + count] END; DEC(b.n, count)
+END Cutout;
+
+PROCEDURE Flip(VAR b: P.Buffer; at: INTEGER);
+BEGIN b.at[at] := ORD(BITS(b.at[at]) / {Pick(8)})
+END Flip;
+
+(* Change a number of a ZIP near one of its records, found from the end by its signature. *)
+PROCEDURE Aim(VAR b: P.Buffer);
+VAR at, sign: INTEGER;
+BEGIN
+  CASE Pick(7) OF 0: sign := 0606H | 1: sign := 0706H | 2: sign := 0605H | 3: sign := 0807H | 4: sign := 0201H | 5: sign := 0403H | 6: sign := 1 END;
+  at := b.n - 4;
+  IF sign = 1 THEN WHILE (at >= 0) & ~((b.at[at] = 1) & (b.at[at + 1] = 0) & (b.at[at + 2] MOD 4 = 0) & (b.at[at + 2] > 0) & (b.at[at + 3] = 0)) DO DEC(at) END
+  ELSE WHILE (at >= 0) & ~((b.at[at] = 80) & (b.at[at + 1] = 75) & (b.at[at + 2] = sign MOD 256) & (b.at[at + 3] = sign DIV 256)) DO DEC(at) END
+  END;
+  INC(at, Pick(56));
+  IF (at >= 0) & (at < b.n) THEN CASE Pick(4) OF 0: b.at[at] := 0 | 1: b.at[at] := 1 | 2: b.at[at] := 255 | 3: b.at[at] := ORD(BITS(b.at[at]) / {0}) END END
+END Aim;
+
+(* Change a header of a TAR and set its checksum right again. *)
+PROCEDURE Forge(VAR b: P.Buffer);
+VAR at, tries, i: INTEGER;
+BEGIN
+  tries := 0; REPEAT at := Pick(b.n DIV Block) * Block; INC(tries) UNTIL (b.at[at + 257] = 117) & (b.at[at + 154] = 0) OR (tries = 50);
+  IF tries < 50 THEN
+    CASE Pick(5) OF
+      0: i := 156; b.at[at + i] := ORD("01234567xgLK\0"[Pick(13)]) | 1: i := 100 + Pick(48) | 2: i := Pick(100) | 3: i := 157 + Pick(108) | 4: i := 345 + Pick(155)
+    END;
+    IF i # 156 THEN CASE Pick(4) OF 0: b.at[at + i] := 0 | 1: b.at[at + i] := 32 | 2: b.at[at + i] := 48 + Pick(10) | 3: Flip(b, at + i) END END;
+    Sum(b, at, FALSE)
+  END
+END Forge;
+
+PROCEDURE Damage*(tar: BOOLEAN; VAR b: P.Buffer);
+VAR i, count: INTEGER;
+BEGIN
+  count := 1 + Pick(3);
+  FOR i := 1 TO count DO
+    IF b.n >= 2 * Block THEN
+      CASE Pick(7) OF
+        0: b.at[Pick(b.n)] := Pick(256) | 1: b.n := Pick(b.n) | 2: Flip(b, b.n - 1 - Pick(200))
+      | 3: CASE Pick(3) OF 0: Cutout(b, Pick(b.n), 1) | 1: Cutout(b, Pick(b.n), 46) | 2: Cutout(b, Pick(b.n DIV Block) * Block, Block) END
+      | 4, 5, 6: IF tar THEN Forge(b) ELSE Aim(b) END
+      END
+    ELSIF b.n > 30 THEN IF tar THEN Flip(b, Pick(b.n)) ELSE Aim(b) END
+    END
+  END
+END Damage;
+
+BEGIN P.Fixed(literals, distances)
+END Maker.
