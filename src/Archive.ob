@@ -1,0 +1,211 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Bounded, in-memory ZIP32 inspection and verified reads.
+    The caller keeps source immutable during each call and supplies disjoint
+    source, scratch and destination arrays. Metadata is revalidated each call;
+    Inspect and Path do not verify payloads. Read verifies before publication.
+    Only contiguous, ordered, comment-free regular-file ZIP32 is supported. *)
+MODULE Archive;
+IMPORT Inflate := Compress.Inflate, CRC := Hash.CRC32;
+CONST
+  Ok* = 0; InvalidInput* = 1; Corrupt* = 2; Unsupported* = 3;
+  UnsafePath* = 4; TooLarge* = 5; NoSpace* = 6; Missing* = 7;
+  LegacyPathEntries = 1024; (* Preserve the original Path entry budget. *)
+TYPE Entry = RECORD name, nameLength, data, compressed, size, crc, method: INTEGER END;
+
+(* Read a little-endian 16-bit ZIP field from a validated offset. *)
+PROCEDURE U16(src: ARRAY OF BYTE; p: INTEGER): INTEGER;
+RETURN src[p] + 256 * src[p+1] END U16;
+(* Read a little-endian 32-bit ZIP field from a validated offset. *)
+PROCEDURE U32(src: ARRAY OF BYTE; p: INTEGER): INTEGER;
+RETURN U16(src, p) + 65536 * U16(src, p+2) END U32;
+
+(* Fold ASCII letters for portable case-insensitive collision checks. *)
+PROCEDURE Lower(c: INTEGER): INTEGER;
+BEGIN IF (c >= 65) & (c <= 90) THEN INC(c, 32) END
+RETURN c END Lower;
+
+(* Windows reserves these basenames even when followed by an extension. LIMITS.md#device-names *)
+PROCEDURE Device(src: ARRAY OF BYTE; p, n: INTEGER): BOOLEAN;
+VAR base, a, b, c, d: INTEGER; yes: BOOLEAN;
+BEGIN
+  base := 0; WHILE (base < n) & (src[p+base] # 46) DO INC(base) END;
+  yes := FALSE;
+  IF base >= 3 THEN
+    a := Lower(src[p]); b := Lower(src[p+1]); c := Lower(src[p+2]);
+    IF base = 3 THEN
+      yes := ((a = 99) & (b = 111) & (c = 110)) OR
+             ((a = 112) & (b = 114) & (c = 110)) OR
+             ((a = 97) & (b = 117) & (c = 120)) OR
+             ((a = 110) & (b = 117) & (c = 108))
+    ELSIF base = 4 THEN
+      d := src[p+3]; yes := (d >= 49) & (d <= 57) &
+        (((a = 99) & (b = 111) & (c = 109)) OR ((a = 108) & (b = 112) & (c = 116)))
+    END
+  END
+RETURN yes END Device;
+
+(* Accept only relative ASCII names with nonempty ordinary segments. *)
+PROCEDURE Safe(src: ARRAY OF BYTE; p, n: INTEGER): BOOLEAN;
+VAR i, c, segment: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := n > 0; segment := 0; i := 0;
+  WHILE ok & (i < n) DO
+    c := src[p+i];
+    IF c = 47 THEN
+      IF (segment = 0) OR ((segment > 0) & (src[p+i-1] = 46)) OR
+         ((segment > 0) & Device(src, p+i-segment, segment)) THEN ok := FALSE END;
+      segment := 0
+    ELSIF ((c >= 97) & (c <= 122)) OR ((c >= 65) & (c <= 90)) OR ((c >= 48) & (c <= 57)) OR
+          (c = 45) OR (c = 95) OR (c = 46) THEN INC(segment)
+    ELSE ok := FALSE END;
+    INC(i)
+  END;
+  IF segment = 0 THEN ok := FALSE
+  ELSIF (src[p+n-1] = 46) OR Device(src, p+n-segment, segment) THEN ok := FALSE
+ END
+RETURN ok END Safe;
+
+(* Equal names and file/descendant collisions are forbidden. *)
+PROCEDURE Collides(src: ARRAY OF BYTE; a, an, b, bn: INTEGER): BOOLEAN;
+VAR i, n: INTEGER; same: BOOLEAN;
+BEGIN
+  n := an; IF bn < n THEN n := bn END; i := 0; same := TRUE;
+  WHILE same & (i < n) DO same := Lower(src[a+i]) = Lower(src[b+i]); INC(i) END;
+  IF same & (an # bn) THEN
+    IF an < bn THEN same := src[b+n] = 47 ELSE same := src[a+n] = 47 END
+  END
+RETURN same END Collides;
+
+(* Validate all metadata and locate an optional ordinal; no archive state survives. LIMITS.md#zip-layout *)
+PROCEDURE Scan(src: ARRAY OF BYTE; used, maxEntries, maxEntryBytes, maxTotal, wanted: INTEGER;
+               enforceSizes: BOOLEAN; VAR count: INTEGER; VAR selected: Entry): INTEGER;
+VAR endpos, cd, cdsize, total, n, p, local, localEnd, j, prior, k, nameLen,
+    extra, comment, size, packed, method, flags, mode, system, crc, rc: INTEGER;
+    entry: Entry;
+BEGIN
+  rc := Ok; count := 0; total := 0;
+  IF (used < 0) OR (used > LEN(src)) OR (maxEntries < 0) OR
+     (maxEntryBytes < 0) OR (maxTotal < 0) THEN rc := InvalidInput
+  ELSIF used < 22 THEN rc := Corrupt
+  ELSE
+    endpos := used - 22;
+    IF (U32(src,endpos) # 101010256) OR (U16(src,endpos+20) # 0) THEN rc := Corrupt
+    ELSIF (U16(src,endpos+4) # 0) OR (U16(src,endpos+6) # 0) OR
+          (U16(src,endpos+8) # U16(src,endpos+10)) THEN rc := Unsupported
+    ELSE
+      n := U16(src,endpos+10); cdsize := U32(src,endpos+12); cd := U32(src,endpos+16);
+      IF (n = 65535) OR (cdsize = 4294967295) OR (cd = 4294967295) THEN rc := Unsupported
+      ELSIF n > maxEntries THEN rc := TooLarge
+      ELSIF (cd > endpos) OR (cdsize # endpos-cd) THEN rc := Corrupt
+      ELSE
+        p := cd; localEnd := 0; j := 0;
+        WHILE (j < n) & (rc = Ok) DO
+          IF (p > endpos) OR (endpos-p < 46) THEN rc := Corrupt
+          ELSIF U32(src,p) # 33639248 THEN rc := Corrupt
+          ELSE
+            flags := U16(src,p+8); method := U16(src,p+10); crc := U32(src,p+16);
+            packed := U32(src,p+20); size := U32(src,p+24); nameLen := U16(src,p+28);
+            extra := U16(src,p+30); comment := U16(src,p+32); local := U32(src,p+42);
+            system := U16(src,p+4) DIV 256; mode := U32(src,p+38) DIV 65536;
+            IF (flags # 0) OR ((method # 0) & (method # 8)) OR (extra # 0) OR (comment # 0) OR
+               (U16(src,p+34) # 0) OR (packed = 4294967295) OR (size = 4294967295) OR
+               (local = 4294967295) OR ((system # 0) & (system # 3)) OR
+               ((U32(src,p+38) MOD 256) DIV 8 MOD 2 = 1) OR
+               ((U32(src,p+38) MOD 256) DIV 16 MOD 2 = 1) OR
+               ((U32(src,p+38) MOD 256) DIV 64 MOD 2 = 1) OR
+               ((mode DIV 4096 MOD 16 # 0) & (mode DIV 4096 MOD 16 # 8)) THEN rc := Unsupported
+            ELSIF nameLen > endpos-p-46 THEN rc := Corrupt
+            ELSIF ~Safe(src,p+46,nameLen) THEN rc := UnsafePath
+            ELSIF enforceSizes & ((size > maxEntryBytes) OR (size > maxTotal-total)) THEN rc := TooLarge
+            ELSIF (method = 0) & (packed # size) THEN rc := Corrupt
+            ELSIF (local # localEnd) OR (local > cd) OR (cd-local < 30) THEN rc := Corrupt
+            ELSIF (U32(src,local) # 67324752) OR (U16(src,local+4) # U16(src,p+6)) OR
+                  (U16(src,local+10) # U16(src,p+12)) OR (U16(src,local+12) # U16(src,p+14)) OR
+                  (U16(src,local+6) # flags) OR
+                  (U16(src,local+8) # method) OR (U32(src,local+14) # crc) OR
+                  (U32(src,local+18) # packed) OR (U32(src,local+22) # size) OR
+                  (U16(src,local+26) # nameLen) OR (U16(src,local+28) # 0) THEN rc := Corrupt
+            ELSIF nameLen > cd-local-30 THEN rc := Corrupt
+            ELSE
+              k := 0; WHILE (k < nameLen) & (rc = Ok) DO
+                IF src[local+30+k] # src[p+46+k] THEN rc := Corrupt END; INC(k)
+              END;
+              entry.data := local+30+nameLen;
+              IF packed > cd-entry.data THEN rc := Corrupt
+              ELSE
+                localEnd := entry.data+packed; prior := cd;
+                WHILE (prior < p) & (rc = Ok) DO
+                  IF Collides(src,prior+46,U16(src,prior+28),p+46,nameLen) THEN rc := UnsafePath
+                  ELSE prior := prior+46+U16(src,prior+28) END
+                END;
+                IF rc = Ok THEN
+                  entry.name := p+46; entry.nameLength := nameLen; entry.compressed := packed;
+                  entry.size := size; entry.crc := crc; entry.method := method;
+                  IF j = wanted THEN selected := entry END;
+                  IF enforceSizes THEN total := total+size END;
+                  p := p+46+nameLen; INC(j)
+                END
+              END
+            END
+          END
+        END;
+        IF (rc = Ok) & ((p # endpos) OR (localEnd # cd)) THEN rc := Corrupt END;
+        IF rc = Ok THEN count := n END
+      END
+    END
+  END
+RETURN rc END Scan;
+
+(** Inspect a bounded complete ZIP32 byte span; only success changes count. *)
+PROCEDURE Inspect*(src: ARRAY OF BYTE; used, maxEntries, maxEntryBytes, maxTotal: INTEGER; VAR count: INTEGER): INTEGER;
+VAR entry: Entry; n, rc: INTEGER;
+BEGIN
+  rc := Scan(src, used, maxEntries, maxEntryBytes, maxTotal, -1, TRUE, n, entry);
+  IF rc = Ok THEN count := n END
+RETURN rc END Inspect;
+
+(** Copy an entry name after validating metadata with a caller-selected entry
+    limit. Failure leaves dst and length untouched; payload CRC is not checked. *)
+PROCEDURE PathWith*(src: ARRAY OF BYTE; used, index, maxEntries: INTEGER;
+                    VAR dst: ARRAY OF BYTE; VAR length: INTEGER): INTEGER;
+VAR entry: Entry; n, i, rc: INTEGER;
+BEGIN
+  rc := Scan(src, used, maxEntries, 0, 0, index, FALSE, n, entry);
+  IF rc = Ok THEN
+    IF (index < 0) OR (index >= n) THEN rc := Missing
+    ELSIF LEN(dst) < entry.nameLength THEN rc := NoSpace
+    ELSE FOR i := 0 TO entry.nameLength-1 DO dst[i] := src[entry.name+i] END; length := entry.nameLength END
+  END
+RETURN rc END PathWith;
+
+(** Copy an entry name with the legacy 1024-entry budget. *)
+PROCEDURE Path*(src: ARRAY OF BYTE; used, index: INTEGER; VAR dst: ARRAY OF BYTE; VAR length: INTEGER): INTEGER;
+RETURN PathWith(src, used, index, LegacyPathEntries, dst, length) END Path;
+
+(** Verify size, compressed extent and CRC in scratch before publishing dst. *)
+PROCEDURE Read*(src: ARRAY OF BYTE; used, index, maxEntries, maxEntryBytes, maxTotal: INTEGER;
+                VAR scratch, dst: ARRAY OF BYTE; VAR written: INTEGER): INTEGER;
+VAR entry: Entry; d: Inflate.Decoder; n, i, rc, consumed, produced, status, crc: INTEGER; ok: BOOLEAN;
+BEGIN
+  rc := Scan(src, used, maxEntries, maxEntryBytes, maxTotal, index, TRUE, n, entry);
+  IF rc = Ok THEN
+    IF (index < 0) OR (index >= n) THEN rc := Missing
+    ELSIF (LEN(scratch) < entry.size) OR (LEN(dst) < entry.size) THEN rc := NoSpace
+    ELSIF entry.method = 0 THEN
+      FOR i := 0 TO entry.size-1 DO scratch[i] := src[entry.data+i] END
+    ELSE
+      status := Inflate.Open(d, Inflate.Raw, entry.size);
+      IF status = Inflate.Ok THEN
+        status := Inflate.Step(d, src, entry.data, entry.compressed, scratch, 0, entry.size, consumed, produced);
+        IF (status # Inflate.Done) OR (consumed # entry.compressed) OR (produced # entry.size) THEN rc := Corrupt END
+      ELSE rc := Corrupt END
+    END;
+    IF rc = Ok THEN
+      ok := CRC.Checksum(scratch, 0, entry.size, crc);
+      IF ~ok OR (crc # entry.crc) THEN rc := Corrupt
+      ELSE FOR i := 0 TO entry.size-1 DO dst[i] := scratch[i] END; written := entry.size END
+    END
+  END
+RETURN rc END Read;
+END Archive.

@@ -1,0 +1,119 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT A := Archive;
+PROCEDURE U16(VAR b: ARRAY OF BYTE; p, v: INTEGER);
+BEGIN b[p] := v MOD 256; b[p+1] := (v DIV 256) MOD 256 END U16;
+PROCEDURE U32(VAR b: ARRAY OF BYTE; p, v: INTEGER);
+BEGIN U16(b, p, v MOD 65536); U16(b, p+2, v DIV 65536) END U32;
+
+(* One or two zero-length stored entries, each with a 300-byte name. *)
+PROCEDURE LongFixture(VAR b: ARRAY OF BYTE; entries: INTEGER; VAR used, central: INTEGER);
+VAR i, j, local, p, e: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(b)-1 DO b[i] := 0 END;
+  central := entries * 330;
+  FOR i := 0 TO entries-1 DO
+    local := i * 330; p := central + i * 346;
+    U32(b, local, 67324752); U16(b, local+4, 20); U16(b, local+26, 300);
+    U32(b, p, 33639248); U16(b, p+4, 20); U16(b, p+6, 20);
+    U16(b, p+28, 300); U32(b, p+42, local);
+    FOR j := 0 TO 299 DO b[local+30+j] := 97; b[p+46+j] := 97 END;
+    IF i = 1 THEN b[local+30] := 65; b[p+46] := 65 END
+  END;
+  e := central + entries * 346; used := e + 22;
+  U32(b, e, 101010256); U16(b, e+8, entries); U16(b, e+10, entries);
+  U32(b, e+12, entries * 346); U32(b, e+16, central)
+END LongFixture;
+
+PROCEDURE LongPaths;
+VAR zip: ARRAY 1400 OF BYTE; short: ARRAY 299 OF BYTE; path: ARRAY 300 OF BYTE;
+    scratch, out: ARRAY 1 OF BYTE; used, cd, count, length, i, written: INTEGER;
+BEGIN
+  LongFixture(zip, 1, used, cd); count := 91;
+  ASSERT(A.Inspect(zip, used, 1, 0, 0, count) = A.Ok); ASSERT(count = 1);
+  FOR i := 0 TO 298 DO short[i] := 171 END; length := 99;
+  ASSERT(A.PathWith(zip, used, 0, 1, short, length) = A.NoSpace);
+  ASSERT(length = 99); FOR i := 0 TO 298 DO ASSERT(short[i] = 171) END;
+  ASSERT(A.PathWith(zip, used, 0, 1, path, length) = A.Ok); ASSERT(length = 300);
+  FOR i := 0 TO 299 DO ASSERT(path[i] = 97) END;
+  written := 9; out[0] := 88; ASSERT(A.Read(zip, used, 0, 1, 0, 0, scratch, out, written) = A.Ok);
+  ASSERT((written = 0) & (out[0] = 88));
+  length := 99; path[0] := 77;
+  ASSERT(A.PathWith(zip, used, 0, -1, path, length) = A.InvalidInput);
+  ASSERT((length = 99) & (path[0] = 77));
+  count := 91; ASSERT(A.Inspect(zip, used, -1, 0, 0, count) = A.InvalidInput); ASSERT(count = 91);
+  ASSERT(A.Inspect(zip, used, 1, -1, 0, count) = A.InvalidInput); ASSERT(count = 91);
+  ASSERT(A.Inspect(zip, used, 1, 0, -1, count) = A.InvalidInput); ASSERT(count = 91);
+  ASSERT(A.Read(zip, used, 0, -1, 0, 0, scratch, out, written) = A.InvalidInput);
+  ASSERT(A.Read(zip, used, 0, 1, -1, 0, scratch, out, written) = A.InvalidInput);
+  ASSERT(A.Read(zip, used, 0, 1, 0, -1, scratch, out, written) = A.InvalidInput);
+  ASSERT((written = 0) & (out[0] = 88));
+  zip[30+259] := 47; zip[30+260] := 46; zip[30+261] := 46; zip[30+262] := 47;
+  FOR i := 259 TO 262 DO zip[cd+46+i] := zip[30+i] END;
+  ASSERT((A.Inspect(zip, used, 1, 0, 0, count) = A.UnsafePath) & (count = 91));
+  ASSERT(A.PathWith(zip, used, 0, 1, path, length) = A.UnsafePath);
+  ASSERT((length = 99) & (path[0] = 77));
+  LongFixture(zip, 2, used, cd);
+  ASSERT(A.Inspect(zip, used, 2, 0, 0, count) = A.UnsafePath);
+  (* The names share 299 bytes, then differ at the final byte. *)
+  zip[360] := 97; zip[cd+346+46] := 97;
+  zip[330+30+299] := 98; zip[cd+346+46+299] := 98;
+  ASSERT((A.Inspect(zip, used, 2, 0, 0, count) = A.Ok) & (count = 2));
+  ASSERT((A.PathWith(zip, used, 1, 2, path, length) = A.Ok) & (length = 300));
+  FOR i := 0 TO 298 DO ASSERT(path[i] = 97) END; ASSERT(path[299] = 98);
+  zip[330+30+299] := 65; zip[cd+346+46+299] := 65;
+  ASSERT(A.Inspect(zip, used, 2, 0, 0, count) = A.UnsafePath);
+  (* Two metadata-only DEFLATE entries each declare 3 billion bytes. *)
+  zip[360] := 98; zip[cd+346+46] := 98;
+  U16(zip, 8, 8); U16(zip, 330+8, 8);
+  U16(zip, cd+10, 8); U16(zip, cd+346+10, 8);
+  U32(zip, 22, 3000000000); U32(zip, 330+22, 3000000000);
+  U32(zip, cd+24, 3000000000); U32(zip, cd+346+24, 3000000000);
+  ASSERT((A.PathWith(zip, used, 1, 2, path, length) = A.Ok) & (length = 300) & (path[0] = 98));
+  ASSERT((A.Inspect(zip, used, 2, 4294967295, 6000000000, count) = A.Ok) & (count = 2))
+END LongPaths;
+
+PROCEDURE Digit(n: INTEGER): INTEGER;
+BEGIN IF n < 10 THEN n := n + 48 ELSE n := n - 10 + 97 END
+RETURN n END Digit;
+
+(* Two-character base-36 names make the first byte vary between entries. *)
+PROCEDURE ManyFixture(VAR zip: ARRAY OF BYTE; entries: INTEGER; VAR used: INTEGER);
+VAR i, local, central, p, e, x, y: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(zip)-1 DO zip[i] := 0 END;
+  central := entries * 32;
+  FOR i := 0 TO entries-1 DO
+    local := i * 32; p := central + i * 48; x := Digit(i MOD 36); y := Digit(i DIV 36);
+    U32(zip, local, 67324752); U16(zip, local+4, 20); U16(zip, local+26, 2);
+    zip[local+30] := x; zip[local+31] := y;
+    U32(zip, p, 33639248); U16(zip, p+4, 20); U16(zip, p+6, 20); U16(zip, p+28, 2);
+    U32(zip, p+42, local); zip[p+46] := x; zip[p+47] := y
+  END;
+  e := central + entries * 48; used := e + 22;
+  U32(zip, e, 101010256); U16(zip, e+8, entries); U16(zip, e+10, entries);
+  U32(zip, e+12, entries * 48); U32(zip, e+16, central)
+END ManyFixture;
+
+PROCEDURE Many;
+VAR zip: ARRAY 82022 OF BYTE; out: ARRAY 2 OF BYTE; scratch: ARRAY 1 OF BYTE;
+    used, n, length, written: INTEGER;
+BEGIN
+  ManyFixture(zip, 1025, used); n := 99;
+  ASSERT((A.Inspect(zip, used, 1024, 0, 0, n) = A.TooLarge) & (n = 99));
+  ASSERT((A.Inspect(zip, used, 1025, 0, 0, n) = A.Ok) & (n = 1025));
+  length := 99; out[0] := 88;
+  ASSERT((A.Path(zip, used, 1024, out, length) = A.TooLarge) & (length = 99) & (out[0] = 88));
+  ASSERT((A.PathWith(zip, used, 1024, 1024, out, length) = A.TooLarge) & (length = 99));
+  ASSERT((A.PathWith(zip, used, 1024, 1025, out, length) = A.Ok) & (length = 2));
+  ASSERT((out[0] = Digit(1024 MOD 36)) & (out[1] = Digit(1024 DIV 36)));
+  written := 42; out[0] := 77;
+  ASSERT((A.Read(zip, used, 1024, 1024, 0, 0, scratch, out, written) = A.TooLarge) & (written = 42));
+  ASSERT((A.Read(zip, used, 1024, 1025, 0, 0, scratch, out, written) = A.Ok) & (written = 0) & (out[0] = 77))
+END Many;
+
+PROCEDURE main(): INTEGER;
+BEGIN LongPaths; Many
+RETURN 0 END main;
+END Main.

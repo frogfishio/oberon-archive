@@ -1,0 +1,12 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT A := Archive, IO, C := IO.Console;
+PROCEDURE main(): INTEGER;
+VAR zip: ARRAY 22 OF BYTE; count: INTEGER;
+BEGIN
+  zip[0] := 80; zip[1] := 75; zip[2] := 5; zip[3] := 6;
+  ASSERT(A.Inspect(zip, 22, 10, 1024, 4096, count) = A.Ok);
+  ASSERT(count = 0); ASSERT(C.PrintLine("empty archive") = IO.Ok)
+RETURN 0 END main;
+END Main.

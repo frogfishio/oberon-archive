@@ -1,0 +1,15 @@
+[package]
+name = "@oberon/archive"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Bounded in-memory inspection and verified reading of a conservative ZIP32 subset."
+keywords = ["oberon", "oberon-07z", "archive"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "LICENSE"]
+
+[dependencies]
+"@oberon/compress" = "=0.1.0"
+"@oberon/hash" = "=0.1.0"

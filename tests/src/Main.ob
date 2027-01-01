@@ -1,0 +1,149 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT A := Archive;
+
+PROCEDURE U16(VAR b: ARRAY OF BYTE; p, v: INTEGER);
+BEGIN b[p] := v MOD 256; b[p + 1] := (v DIV 256) MOD 256 END U16;
+PROCEDURE U32(VAR b: ARRAY OF BYTE; p, v: INTEGER);
+BEGIN U16(b, p, v MOD 65536); U16(b, p + 2, v DIV 65536) END U32;
+
+(* Two independently specified ZIP32 members, both containing abc. Mode 1
+   names them a and a/b to exercise a file/descendant collision. *)
+PROCEDURE Fixture(VAR b: ARRAY OF BYTE; mode: INTEGER; VAR used, local2, cd1, cd2: INTEGER);
+VAR i, n1, n2, e: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(b) - 1 DO b[i] := 0 END;
+  n1 := 5; n2 := 5; IF mode = 1 THEN n1 := 1; n2 := 3 END;
+  local2 := 30 + n1 + 3; cd1 := local2 + 30 + n2 + 5; cd2 := cd1 + 46 + n1; e := cd2 + 46 + n2; used := e + 22;
+  U32(b, 0, 67324752); U16(b, 4, 20); U32(b, 14, 891568578); U32(b, 18, 3); U32(b, 22, 3); U16(b, 26, n1);
+  U32(b, local2, 67324752); U16(b, local2 + 4, 20); U16(b, local2 + 8, 8);
+  U32(b, local2 + 14, 891568578); U32(b, local2 + 18, 5); U32(b, local2 + 22, 3); U16(b, local2 + 26, n2);
+  U32(b, cd1, 33639248); U16(b, cd1 + 4, 20); U16(b, cd1 + 6, 20);
+  U32(b, cd1 + 16, 891568578); U32(b, cd1 + 20, 3); U32(b, cd1 + 24, 3); U16(b, cd1 + 28, n1);
+  U32(b, cd2, 33639248); U16(b, cd2 + 4, 20); U16(b, cd2 + 6, 20); U16(b, cd2 + 10, 8);
+  U32(b, cd2 + 16, 891568578); U32(b, cd2 + 20, 5); U32(b, cd2 + 24, 3); U16(b, cd2 + 28, n2); U32(b, cd2 + 42, local2);
+  b[30] := 97; b[cd1 + 46] := 97; b[local2 + 30] := 98; b[cd2 + 46] := 98;
+  IF mode = 1 THEN
+    b[local2 + 30] := 97; b[cd2 + 46] := 97;
+    b[local2 + 31] := 47; b[cd2 + 47] := 47; b[local2 + 32] := 98; b[cd2 + 48] := 98
+  ELSE
+    b[31] := 46; b[32] := 116; b[33] := 120; b[34] := 116;
+    b[local2 + 31] := 46; b[local2 + 32] := 116; b[local2 + 33] := 120; b[local2 + 34] := 116;
+    FOR i := 1 TO 4 DO b[cd1 + 46 + i] := b[30 + i]; b[cd2 + 46 + i] := b[local2 + 30 + i] END
+  END;
+  b[30 + n1] := 97; b[31 + n1] := 98; b[32 + n1] := 99;
+  b[local2 + 30 + n2] := 75; b[local2 + 31 + n2] := 76; b[local2 + 32 + n2] := 74;
+  b[local2 + 33 + n2] := 6; b[local2 + 34 + n2] := 0;
+  U32(b, e, 101010256); U16(b, e + 8, 2); U16(b, e + 10, 2); U32(b, e + 12, e - cd1); U32(b, e + 16, cd1)
+END Fixture;
+
+PROCEDURE main(): INTEGER;
+VAR b: ARRAY 256 OF BYTE; scratch, out: ARRAY 16 OF BYTE; tiny: ARRAY 2 OF BYTE;
+  used, l2, c1, c2, n, w, i, rc: INTEGER;
+BEGIN
+  Fixture(b, 0, used, l2, c1, c2);
+  n := 91; ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Ok); ASSERT(n = 2);
+  w := 99; ASSERT(A.Path(b, used, 1, out, w) = A.Ok);
+  ASSERT((w = 5) & (out[0] = 98) & (out[1] = 46) & (out[2] = 116) & (out[3] = 120) & (out[4] = 116));
+  tiny[0] := 177; w := 99; ASSERT(A.Path(b, used, 1, tiny, w) = A.NoSpace); ASSERT((w = 99) & (tiny[0] = 177));
+  ASSERT(A.Path(b, used, 2, out, w) = A.Missing); ASSERT(w = 99);
+  FOR i := 0 TO 1 DO
+    out[0] := 177; out[3] := 178; w := 99;
+    ASSERT(A.Read(b, used, i, 2, 3, 6, scratch, out, w) = A.Ok);
+    ASSERT((w = 3) & (out[0] = 97) & (out[1] = 98) & (out[2] = 99) & (out[3] = 178))
+  END;
+  out[0] := 177; w := 99; ASSERT(A.Read(b, used, 0, 2, 3, 6, tiny, out, w) = A.NoSpace);
+  ASSERT((out[0] = 177) & (w = 99));
+  n := 91; ASSERT(A.Inspect(b, used, 1, 3, 6, n) = A.TooLarge); ASSERT(n = 91);
+  ASSERT(A.Inspect(b, used, 2, 2, 6, n) = A.TooLarge); ASSERT(n = 91);
+  ASSERT(A.Inspect(b, used, 2, 3, 5, n) = A.TooLarge); ASSERT(n = 91);
+  ASSERT(A.Inspect(b, -1, 2, 3, 6, n) = A.InvalidInput); ASSERT(n = 91);
+  ASSERT(A.Inspect(b, used - 1, 2, 3, 6, n) = A.Corrupt); ASSERT(n = 91);
+
+  (* Mismatched local metadata and extents are rejected. *)
+  b[14] := 0; ASSERT((A.Inspect(b, used, 2, 3, 6, n) = A.Corrupt) & (n = 91)); b[14] := 194;
+  b[c1 + 16] := 0; ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Corrupt); b[c1 + 16] := 194;
+  b[30] := 98; ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Corrupt); b[30] := 97;
+  U32(b, c2 + 42, 0); ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Corrupt); U32(b, c2 + 42, l2);
+  U32(b, c2 + 20, 500); U32(b, l2 + 18, 500);
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Corrupt);
+  U32(b, c2 + 20, 5); U32(b, l2 + 18, 5);
+  U32(b, c2 + 24, 4); U32(b, l2 + 22, 4);
+  out[0] := 177; w := 99; rc := A.Read(b, used, 1, 2, 4, 7, scratch, out, w);
+  ASSERT((rc = A.Corrupt) & (w = 99) & (out[0] = 177));
+  U32(b, c2 + 24, 3); U32(b, l2 + 22, 3);
+  (* Valid matching headers but corrupt payload must not publish. *)
+  b[35] := 120; out[0] := 177; w := 99;
+  ASSERT((A.Read(b, used, 0, 2, 3, 6, scratch, out, w) = A.Corrupt) & (w = 99));
+  ASSERT((w = 99) & (out[0] = 177)); b[35] := 97;
+  U32(b, 14, 0); U32(b, c1 + 16, 0);
+  ASSERT(A.Read(b, used, 0, 2, 3, 6, scratch, out, w) = A.Corrupt);
+  ASSERT((w = 99) & (out[0] = 177));
+  U32(b, 14, 891568578); U32(b, c1 + 16, 891568578);
+  b[l2 + 35] := 0; ASSERT(A.Read(b, used, 1, 2, 3, 6, scratch, out, w) = A.Corrupt);
+  ASSERT((w = 99) & (out[0] = 177));
+
+  Fixture(b, 0, used, l2, c1, c2);
+  U16(b, c1 + 8, 1); ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Unsupported); U16(b, c1 + 8, 0);
+  U16(b, c1 + 10, 99); ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Unsupported); U16(b, c1 + 10, 0);
+  U16(b, c1 + 4, 788); U32(b, c1 + 38, 2684354560);
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Unsupported);
+
+  Fixture(b, 0, used, l2, c1, c2);
+  b[30] := 46; b[31] := 46; b[32] := 47; b[33] := 120; b[34] := 120;
+  FOR i := 0 TO 4 DO b[c1 + 46 + i] := b[30 + i] END;
+  ASSERT((A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath) & (n = 91));
+  Fixture(b, 0, used, l2, c1, c2);
+  FOR i := 0 TO 4 DO b[l2 + 30 + i] := b[30 + i]; b[c2 + 46 + i] := b[30 + i] END;
+  ASSERT((A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath) & ((n = 91) & (w = 99)));
+  b[l2 + 30] := 65; b[c2 + 46] := 65;
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath);
+  Fixture(b, 0, used, l2, c1, c2);
+  b[30] := 0; b[c1 + 46] := 0;
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath);
+  Fixture(b, 0, used, l2, c1, c2);
+  b[30] := 47; b[c1 + 46] := 47;
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath);
+  Fixture(b, 0, used, l2, c1, c2);
+  b[31] := 92; b[c1 + 47] := 92;
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath);
+  Fixture(b, 1, used, l2, c1, c2);
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath);
+
+  Fixture(b, 0, used, l2, c1, c2);
+  b[30] := 65; b[c1 + 46] := 65;
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Ok);
+  ASSERT(A.Path(b, used, 0, out, w) = A.Ok); ASSERT(out[0] = 65);
+  b[30] := 67; b[31] := 79; b[32] := 78; b[33] := 46; b[34] := 120;
+  FOR i := 0 TO 4 DO b[c1 + 46 + i] := b[30 + i] END;
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath);
+
+  Fixture(b, 0, used, l2, c1, c2);
+  U32(b, c1 + 24, 4294967295);
+  ASSERT(A.Inspect(b, used, 2, 3, 6, n) = A.Unsupported);
+  Fixture(b, 0, used, l2, c1, c2);
+  U32(b, c2 + 24, 2); U32(b, l2 + 22, 2);
+  out[0] := 177; w := 99;
+  ASSERT(A.Read(b, used, 1, 2, 3, 6, scratch, out, w) = A.Corrupt);
+  ASSERT((w = 99) & (out[0] = 177));
+
+  (* An extra byte after a complete raw stream must not be ignored. *)
+  Fixture(b, 0, used, l2, c1, c2);
+  FOR i := used - 1 TO c1 BY -1 DO b[i + 1] := b[i] END;
+  b[c1] := 0; INC(c1); INC(c2); INC(used);
+  U32(b, used - 6, c1); U32(b, l2 + 18, 6); U32(b, c2 + 20, 6);
+  out[0] := 177; w := 99;
+  ASSERT((A.Read(b, used, 1, 2, 3, 7, scratch, out, w) = A.Corrupt) & (w = 99));
+  ASSERT((w = 99) & (out[0] = 177));
+
+  (* A raw stream missing its final byte can produce abc but is not done. *)
+  Fixture(b, 0, used, l2, c1, c2);
+  FOR i := c1 TO used - 1 DO b[i - 1] := b[i] END;
+  DEC(c1); DEC(c2); DEC(used);
+  U32(b, used - 6, c1); U32(b, l2 + 18, 4); U32(b, c2 + 20, 4);
+  out[0] := 177; w := 99;
+  ASSERT((A.Read(b, used, 1, 2, 3, 8, scratch, out, w) = A.Corrupt) & (w = 99));
+  ASSERT(out[0] = 177)
+RETURN 0 END main;
+END Main.

@@ -1,0 +1,221 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "METADATA",
+      "statement": "Inspect matching contiguous ZIP32 metadata, enforce limits and reject unsafe paths and collisions without changing count on failure.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "path",
+        "collision",
+        "header",
+        "total"
+      ]
+    },
+    {
+      "id": "CONTENT",
+      "statement": "Read stored or DEFLATE entries only after exact length and CRC verification, preserving destination on failure.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "crc",
+        "extent",
+        "decoder-status"
+      ]
+    },
+    {
+      "id": "CALLER-BOUNDS",
+      "statement": "Inspect, PathWith and Read honor the caller\u2019s entry budget and accept safe ZIP32 paths independently of their length while refusing unsafe names and preserving outputs on failure.",
+      "clients": [
+        "large"
+      ],
+      "faults": [
+        "long-name",
+        "entry-budget",
+        "path-exact",
+        "metadata-only"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "large",
+      "package": "tests",
+      "main": "tests/Large.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "path",
+      "file": "src/Archive.ob",
+      "client": "self",
+      "old": "ELSIF ~Safe(src,p+46,nameLen) THEN rc := UnsafePath",
+      "new": "ELSIF FALSE THEN rc := UnsafePath",
+      "caught": {
+        "at": "(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath) & (n = 91)"
+      }
+    },
+    {
+      "id": "collision",
+      "file": "src/Archive.ob",
+      "client": "self",
+      "old": "IF Collides(src,prior+46,U16(src,prior+28),p+46,nameLen) THEN rc := UnsafePath",
+      "new": "IF FALSE THEN rc := UnsafePath",
+      "caught": {
+        "at": "(A.Inspect(b, used, 2, 3, 6, n) = A.UnsafePath) & ((n = 91) & (w = 99))"
+      }
+    },
+    {
+      "id": "header",
+      "file": "src/Archive.ob",
+      "client": "self",
+      "old": "(U32(src,local+14) # crc)",
+      "new": "FALSE",
+      "caught": {
+        "at": "(A.Inspect(b, used, 2, 3, 6, n) = A.Corrupt) & (n = 91)"
+      }
+    },
+    {
+      "id": "total",
+      "file": "src/Archive.ob",
+      "client": "self",
+      "old": "(size > maxTotal-total)",
+      "new": "(size > maxTotal)",
+      "caught": {
+        "at": "A.Inspect(b, used, 2, 3, 5, n) = A.TooLarge"
+      }
+    },
+    {
+      "id": "crc",
+      "file": "src/Archive.ob",
+      "client": "self",
+      "old": "(crc # entry.crc)",
+      "new": "FALSE",
+      "caught": {
+        "at": "(A.Read(b, used, 0, 2, 3, 6, scratch, out, w) = A.Corrupt) & (w = 99)"
+      }
+    },
+    {
+      "id": "extent",
+      "file": "src/Archive.ob",
+      "client": "self",
+      "old": "IF (status # Inflate.Done) OR (consumed # entry.compressed) OR (produced # entry.size) THEN rc := Corrupt END",
+      "new": "IF (status # Inflate.Done) OR (produced # entry.size) THEN rc := Corrupt END",
+      "caught": {
+        "at": "A.Read(b, used, 1, 2, 3, 7, scratch, out, w) = A.Corrupt"
+      }
+    },
+    {
+      "id": "decoder-status",
+      "file": "src/Archive.ob",
+      "client": "self",
+      "old": "IF (status # Inflate.Done) OR (consumed # entry.compressed) OR (produced # entry.size) THEN rc := Corrupt END",
+      "new": "IF (consumed # entry.compressed) OR (produced # entry.size) THEN rc := Corrupt END",
+      "caught": {
+        "at": "A.Read(b, used, 1, 2, 3, 8, scratch, out, w) = A.Corrupt"
+      }
+    },
+    {
+      "id": "long-name",
+      "file": "src/Archive.ob",
+      "client": "large",
+      "old": "ok := n > 0; segment := 0; i := 0;",
+      "new": "ok := (n > 0) & (n <= 255); segment := 0; i := 0;",
+      "caught": {
+        "at": "ASSERT(A.Inspect(zip, used, 1, 0, 0, count) = A.Ok);"
+      }
+    },
+    {
+      "id": "entry-budget",
+      "file": "src/Archive.ob",
+      "client": "large",
+      "old": "ELSIF n > maxEntries THEN rc := TooLarge",
+      "new": "ELSIF (n > maxEntries) OR (n > 1024) THEN rc := TooLarge",
+      "caught": {
+        "at": "ASSERT((A.Inspect(zip, used, 1025, 0, 0, n) = A.Ok) & (n = 1025));"
+      }
+    },
+    {
+      "id": "path-exact",
+      "file": "src/Archive.ob",
+      "client": "large",
+      "old": "ELSIF LEN(dst) < entry.nameLength THEN rc := NoSpace",
+      "new": "ELSIF LEN(dst) <= entry.nameLength THEN rc := NoSpace",
+      "caught": {
+        "at": "ASSERT(A.PathWith(zip, used, 0, 1, path, length) = A.Ok);"
+      }
+    },
+    {
+      "id": "metadata-only",
+      "file": "src/Archive.ob",
+      "client": "large",
+      "old": "Scan(src, used, maxEntries, 0, 0, index, FALSE, n, entry)",
+      "new": "Scan(src, used, maxEntries, 0, 0, index, TRUE, n, entry)",
+      "caught": {
+        "at": "ASSERT((A.PathWith(zip, used, 1, 2, path, length) = A.Ok) & (length = 300) & (path[0] = 98));"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "borrowed": [],
+  "unnoticed": [],
+  "performance": [
+    {
+      "id": "read",
+      "statement": "Provisional target for inspection and verified reading of one stored 3-byte entry; pending measurement.",
+      "package": "benchmarks",
+      "unit": "thousand inspect-and-read cycles",
+      "small": 100,
+      "large": 400,
+      "at_least": 100,
+      "memory_kb": 8192
+    }
+  ],
+  "jobs": [
+    {
+      "id": "empty",
+      "ask": "Inspect an empty ZIP32 and print its entry count. The input is hexadecimal ZIP bytes separated by spaces.",
+      "input": "50 4b 05 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "expect": "0"
+    },
+    {
+      "id": "path",
+      "ask": "Inspect a ZIP32 with one stored file a.txt and print its path. The input is hexadecimal ZIP bytes separated by spaces.",
+      "input": "50 4b 03 04 14 00 00 00 00 00 00 00 00 00 c2 41 24 35 03 00 00 00 03 00 00 00 05 00 00 00 61 2e 74 78 74 61 62 63 50 4b 01 02 14 00 14 00 00 00 00 00 00 00 00 00 c2 41 24 35 03 00 00 00 03 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 61 2e 74 78 74 50 4b 05 06 00 00 00 00 01 00 01 00 33 00 00 00 26 00 00 00 00 00",
+      "expect": "a.txt"
+    },
+    {
+      "id": "bad",
+      "ask": "Inspect a ZIP32 with an absolute path and print unsafe on rejection. The input is hexadecimal ZIP bytes separated by spaces.",
+      "input": "50 4b 03 04 14 00 00 00 00 00 00 00 00 00 c2 41 24 35 03 00 00 00 03 00 00 00 06 00 00 00 2f 61 2e 74 78 74 61 62 63 50 4b 01 02 14 00 14 00 00 00 00 00 00 00 00 00 c2 41 24 35 03 00 00 00 03 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 2f 61 2e 74 78 74 50 4b 05 06 00 00 00 00 01 00 01 00 34 00 00 00 27 00 00 00 00 00",
+      "expect": "unsafe"
+    },
+    {
+      "id": "caller-budget",
+      "ask": "Use PathWith with a caller-supplied maximum of two entries on the provided single-file ZIP32 and print its path. The input is hexadecimal ZIP bytes separated by spaces.",
+      "input": "50 4b 03 04 14 00 00 00 00 00 00 00 00 00 c2 41 24 35 03 00 00 00 03 00 00 00 05 00 00 00 61 2e 74 78 74 61 62 63 50 4b 01 02 14 00 14 00 00 00 00 00 00 00 00 00 c2 41 24 35 03 00 00 00 03 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 61 2e 74 78 74 50 4b 05 06 00 00 00 00 01 00 01 00 33 00 00 00 26 00 00 00 00 00",
+      "expect": "a.txt"
+    }
+  ]
+}
